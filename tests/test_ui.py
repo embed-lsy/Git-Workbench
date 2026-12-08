@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QPoint, QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, QLabel, QPushButton
 
 from git_workbench.collaboration import Collaborators
 from git_workbench.gitrepo import (
@@ -591,6 +591,56 @@ class UserFlowTests(unittest.TestCase):
         with patch.object(self.window, "open_repo") as open_repo:
             self.window.open_last_project()
             open_repo.assert_not_called()
+
+    def test_collaborator_email_choices_are_reused_without_copying_project_markers(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-collaborators-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        settings_path = str(root / "preferences.ini")
+        saved = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
+        original = Collaborators(frozenset({"me@example.test", "lab@example.test"}),
+                                 frozenset({"agent@example.test"}), "[old project]", {"a" * 40: "mine"})
+        saved.remember(root / "old-board")
+        saved.remember_collaborators(root / "old-board", original)
+        saved.remember(root / "another-board")
+        saved.remember_collaborators(root / "another-board", replace(original, marker="[other project]"))
+
+        self.close_window()
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.window.show()
+        self.repo.root = root / "new-board"
+        self.show_state("main", (commit("b", "new project"),))
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.data is not None, "open a new project")
+
+        def choose_emails(dialog):
+            form = dialog.findChild(QFormLayout)
+            role = QFormLayout.ItemRole.FieldRole
+            my_row, agent_row = (form.itemAt(row, role).layout() for row in range(2))
+            mine, my_picker = (my_row.itemAt(i).widget() for i in range(2))
+            agent, agent_picker = (agent_row.itemAt(i).widget() for i in range(2))
+            marker = form.itemAt(2, role).widget()
+            self.assertEqual([action.text() for action in my_picker.menu().actions()],
+                             ["lab@example.test", "me@example.test"])
+            self.assertEqual([action.text() for action in agent_picker.menu().actions()], ["agent@example.test"])
+            self.assertEqual((mine.text(), agent.text(), marker.text()), ("", "", ""))
+            my_picker.menu().actions()[1].trigger()
+            self.assertEqual(mine.text(), "me@example.test")
+            mine.setText(mine.text() + ", alias@example.test")
+            agent_picker.menu().actions()[0].trigger()
+            marker.setText("[new project]")
+            return QDialog.DialogCode.Accepted
+
+        self.window.nav.button(1).click()
+        with patch.object(QDialog, "exec", new=choose_emails):
+            self.window.collaborator_button.click()
+        reopened = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.assertEqual(reopened.collaborators_for(root / "old-board"), original)
+        self.assertEqual(reopened.collaborators_for(self.repo.root), Collaborators(
+            frozenset({"me@example.test", "alias@example.test"}), frozenset({"agent@example.test"}), "[new project]",
+        ))
+        self.assertIn("alias@example.test", reopened.author_email_choices()[0])
 
     def test_remote_name_dropdown_shows_saved_address_and_allows_new_name(self):
         github = Remote("github", ("https://github.com/example/board.git",))

@@ -95,6 +95,14 @@ class RecentProjects:
             self._collaborators[key] = Collaborators.decode(value)
         return self._collaborators[key]
 
+    def author_email_choices(self) -> tuple[list[str], list[str]]:
+        mine, agent = set(), set()
+        for project in self._projects.values():
+            profile = self.collaborators_for(project.path)
+            mine.update(profile.mine)
+            agent.update(profile.agent)
+        return sorted(mine), sorted(agent)
+
     def remember_collaborators(self, folder: str | Path, profile: Collaborators) -> bool:
         key = _settings_key(folder)
         self._collaborators[key] = profile

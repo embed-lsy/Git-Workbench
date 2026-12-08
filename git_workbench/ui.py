@@ -10,7 +10,8 @@ from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QHeaderView, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QScrollArea, QSizePolicy, QSplitter, QStackedLayout, QStackedWidget,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
+    QSizePolicy, QSplitter, QStackedLayout, QStackedWidget,
     QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -1096,17 +1097,34 @@ class Workbench(QMainWindow):
         dialog.setMinimumWidth(520)
         layout = QVBoxLayout(dialog)
         form = QFormLayout()
-        mine = QLineEdit(", ".join(sorted(self.collaborators.mine)))
-        mine.setPlaceholderText("用于提交的邮箱，多个用逗号分隔")
-        agent = QLineEdit(", ".join(sorted(self.collaborators.agent)))
-        agent.setPlaceholderText("Agent 提交使用的邮箱，多个用逗号分隔")
+        my_choices, agent_choices = self.recent_projects.author_email_choices()
+        fields = []
+        for title, addresses, choices in (
+            ("我的作者邮箱", self.collaborators.mine, my_choices),
+            ("Agent 作者邮箱", self.collaborators.agent, agent_choices),
+        ):
+            field = QLineEdit(", ".join(sorted(addresses)))
+            field.setAccessibleName(title)
+            field.setPlaceholderText("输入作者邮箱")
+            picker = QPushButton("已用邮箱")
+            picker.setAccessibleName(f"{title}，选择已用邮箱")
+            picker.setEnabled(bool(choices))
+            menu = QMenu(picker)
+            for address in choices:
+                action = menu.addAction(address)
+                action.triggered.connect(lambda _checked=False, edit=field, value=address: edit.setText(value))
+            picker.setMenu(menu)
+            row = QHBoxLayout()
+            row.addWidget(field, 1)
+            row.addWidget(picker)
+            form.addRow(title, row)
+            fields.append(field)
+        mine, agent = fields
         marker = QLineEdit(self.collaborators.marker)
         marker.setPlaceholderText("提交说明中约定的固定文字，例如 [Agent]")
-        form.addRow("我的作者邮箱", mine)
-        form.addRow("Agent 作者邮箱", agent)
         form.addRow("Agent 标记", marker)
         layout.addLayout(form)
-        hint = label("共用邮箱可填入双方。有约定标记的提交归给 Agent，其余待归类。", "quiet")
+        hint = label("多个邮箱用逗号分隔。共用邮箱可填入双方，有标记的提交归给 Agent，其余待归类。", "quiet")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         layout.addWidget(dialog_buttons(dialog, "保存"))
