@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, Q
 
 from git_workbench.collaboration import Collaborators
 from git_workbench.gitrepo import (
-    Branch, Commit, CommitActivity, CommitFile, FileChange, GitFailure, GitResult, Head, NotRepository, PullContext, PullRequest,
+    Branch, Commit, CommitActivity, CommitAuthor, CommitFile, FileChange, GitFailure, GitResult, Head, NotRepository, PullContext, PullRequest,
     PushContext, PushRequest, Remote, Repository, RestorePlan, Snapshot, WorkState,
 )
 from git_workbench.recent_projects import RecentProjects
@@ -35,6 +35,9 @@ class UserFlowTests(unittest.TestCase):
         cls.app.setStyle("Fusion")
 
     def setUp(self):
+        sound = patch("git_workbench.ui.play_action_sound", return_value=None)
+        self.play_sound = sound.start()
+        self.addCleanup(sound.stop)
         self.window = Workbench()
         self.window.timer.setInterval(40)
         self.addCleanup(self.close_window)
@@ -52,6 +55,7 @@ class UserFlowTests(unittest.TestCase):
         self.window.timer.stop()
         self.window._pool.waitForDone()
         self.window._statistics_pool.waitForDone()
+        self.window._sound_pool.waitForDone()
         self.app.processEvents()
         self.window.close()
         self.window._pool.waitForDone()
@@ -180,7 +184,7 @@ class UserFlowTests(unittest.TestCase):
             QTest.mouseClick(self.window.open_button, Qt.MouseButton.LeftButton)
             self.wait_for(lambda: self.window.files.topLevelItemCount() == 1, "open repository")
 
-        def save_checked(*_):
+        def save_checked(*_, **_options):
             self.show_state("main", (committed, baseline))
             return GitResult(0, "", "")
 
@@ -188,9 +192,10 @@ class UserFlowTests(unittest.TestCase):
         self.window.files.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
         self.window.message.setPlainText(committed.subject)
         self.assertTrue(self.window.commit_button.isEnabled())
-        QTest.mouseClick(self.window.commit_button, Qt.MouseButton.LeftButton)
+        with patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Accepted):
+            QTest.mouseClick(self.window.commit_button, Qt.MouseButton.LeftButton)
         self.wait_for(lambda: self.window.data.history[0] == committed, "commit button refresh")
-        self.repo.commit_selected.assert_called_once_with((path,), committed.subject, initial)
+        self.repo.commit_selected.assert_called_once_with((path,), committed.subject, initial, author=None)
 
         self.show_state("agent/driver", (committed, baseline), (change,), "+agent edit")
         self.wait_for(lambda: self.window.head_badge.text() == "agent/driver · HEAD bbbbbbbb" and
@@ -235,6 +240,99 @@ class UserFlowTests(unittest.TestCase):
         self.assertEqual(self.window._historical(), restored)
         self.assertIn(restored.oid[:8], self.window.restore_feedback.text())
         self.assertIn("当前 HEAD", self.window.history.currentItem().text(2))
+
+    def test_choose_agent_author_for_reviewed_files_and_cancel_keeps_draft(self):
+        path = "src/driver.c"
+        base = commit("a", "baseline")
+        change = FileChange(path, working="M")
+        head = self.show_state("main", (base,), (change,))
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.data is not None, "open firmware project")
+        self.window._save_collaborators(Collaborators(
+            frozenset({"shared@example.test"}), frozenset({"shared@example.test", "agent-alt@example.test"}), "[Agent]",
+        ))
+        self.window.files.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
+        self.window.message.setPlainText("Review driver module")
+
+        with patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Rejected):
+            self.window.commit_button.click()
+        self.repo.commit_selected.assert_not_called()
+        self.assertEqual(self.window.checked, {path})
+        self.assertEqual(self.window.message.toPlainText(), "Review driver module")
+
+        def choose_agent(dialog):
+            self.assertTrue(dialog.mine.isChecked())
+            self.assertIsNone(dialog.author())
+            dialog.agent.setChecked(True)
+            dialog.agent_emails.setCurrentRow(-1)
+            self.assertFalse(dialog.confirm.isEnabled())
+            dialog.agent_emails.setCurrentRow(1)
+            dialog.agent_name.setText("Firmware Agent")
+            self.assertTrue(dialog.confirm.isEnabled())
+            return QDialog.DialogCode.Accepted
+
+        revised = replace(commit("b", "Review driver module", base), author="Firmware Agent",
+                          email="shared@example.test", message="Review driver module\n\n[Agent]")
+
+        def save_checked(*_, **_options):
+            self.show_state("main", (revised, base))
+            return GitResult(0, "", "")
+
+        self.repo.commit_selected.side_effect = save_checked
+        with patch.object(QDialog, "exec", new=choose_agent):
+            self.window.commit_button.click()
+        self.wait_for(lambda: self.window.data.history[0] == revised, "refresh reviewed Agent commit")
+        self.repo.commit_selected.assert_called_once_with((path,), revised.message, head,
+                                                         author=CommitAuthor("Firmware Agent", "shared@example.test"))
+        self.assertEqual(self.window.collaborators.role(revised), "agent")
+
+    def test_action_sound_plays_at_configured_volume_and_settings_survive_restart(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-audio-")
+        self.addCleanup(temporary.cleanup)
+        settings_path = str(Path(temporary.name) / "preferences.ini")
+        self.close_window()
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.window.show()
+        change = FileChange("driver.c", working="M")
+        self.show_state("main", (commit("a", "baseline"),), (change,))
+        self.repo.push_context.side_effect = GitFailure("test push context")
+        self.repo.pull_context.side_effect = GitFailure("test pull context")
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.data is not None, "open repository for sound buttons")
+
+        self.window.files.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
+        self.window.message.setPlainText("driver change")
+        self.window.sound_volume.setValue(57)
+        with patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Rejected):
+            for button in (self.window.commit_button, self.window.push_button, self.window.pull_button):
+                self.assertTrue(button.isEnabled())
+                self.play_sound.reset_mock()
+                button.click()
+                self.window._sound_pool.waitForDone()
+                self.wait_for(lambda: not self.window._busy, "finish button action")
+                self.play_sound.assert_called_once_with(57)
+
+        self.play_sound.reset_mock()
+        self.window.sound_preview.click()
+        self.window._sound_pool.waitForDone()
+        self.play_sound.assert_called_once_with(57)
+
+        self.play_sound.reset_mock()
+        self.window.sound_enabled.setChecked(False)
+        self.assertFalse(self.window.sound_preview.isEnabled())
+        self.window.pull_button.click()
+        self.window._sound_pool.waitForDone()
+        self.wait_for(lambda: not self.window._busy, "finish muted pull action")
+        self.play_sound.assert_not_called()
+        self.assertEqual(self.repo.pull_context.call_count, 2)
+
+        self.close_window()
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.assertFalse(self.window.sound_enabled.isChecked())
+        self.assertEqual(self.window.sound_volume.value(), 57)
+        self.assertEqual(self.window.sound_level.text(), "57%")
 
     def test_collaborator_lanes_statistics_and_file_first_commit_review(self):
         day = date.today().isoformat()

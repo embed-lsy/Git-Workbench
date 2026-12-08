@@ -11,11 +11,13 @@ from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QHeaderView, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
-    QSizePolicy, QSplitter, QStackedLayout, QStackedWidget,
+    QSizePolicy, QSlider, QSplitter, QStackedLayout, QStackedWidget,
     QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .button_sound import play_action_sound
 from .collaboration import ROLE_COLORS, ROLE_NAMES, ROLES, Collaborators, activity_report, email_set
+from .commit_dialog import CommitDialog
 from .files_page import FilesPage
 from .gitrepo import FileChange, GitFailure, NotRepository, Repository, Snapshot
 from .icons import application_icon, file_icon, toolbar_icon
@@ -32,6 +34,8 @@ _HISTORY_PAGE = 200
 _ACTION_NAMES = {"A": "新增", "D": "删除", "M": "修改", "T": "类型变更", "R": "重命名", "C": "复制"}
 _WORKSPACE, _HISTORY, _FILES, _REMOTES, _SETTINGS, _STATISTICS = range(6)
 _OPEN_LAST_SETTING = "app/openLastProject"
+_SOUND_ENABLED_SETTING = "app/actionSoundEnabled"
+_SOUND_VOLUME_SETTING = "app/actionSoundVolume"
 
 
 def table(headers):
@@ -87,6 +91,8 @@ class Workbench(QMainWindow):
         self._pool.setMaxThreadCount(1)
         self._statistics_pool = QThreadPool(self)
         self._statistics_pool.setMaxThreadCount(1)
+        self._sound_pool = QThreadPool(self)
+        self._sound_pool.setMaxThreadCount(1)
 
         self.setWindowTitle("Git 工作台")
         self.setWindowIcon(application_icon())
@@ -142,9 +148,9 @@ class Workbench(QMainWindow):
         bar.addStretch(1)
 
         self.refresh_button = button("刷新", self._refresh_now, icon_name="refresh")
-        self.pull_button = button("拉取…", self._choose_pull, icon_name="pull")
+        self.pull_button = self._button_with_sound("拉取…", self._choose_pull, icon_name="pull")
         self.pull_button.setToolTip("将选定的远程分支拉取到当前本地分支")
-        self.push_button = button("推送…", self._choose_push, icon_name="push")
+        self.push_button = self._button_with_sound("推送…", self._choose_push, icon_name="push")
         self.push_button.setToolTip("推送当前分支到选定的远程仓库")
         self.sidebar_toggle = button("", self._toggle_sidebar, icon_name="sidebar")
         self.sidebar_toggle.setAccessibleName("切换主侧栏")
@@ -430,8 +436,8 @@ class Workbench(QMainWindow):
         self.message.setAccessibleName("提交说明")
         self.message.textChanged.connect(self._enable)
         commit.addWidget(self.message)
-        self.commit_button = button("提交", self._commit, primary=True, icon_name="check")
-        self.commit_button.setToolTip("将勾选文件的当前内容写入提交")
+        self.commit_button = self._button_with_sound("提交", self._commit, primary=True, icon_name="check")
+        self.commit_button.setToolTip("选择作者后提交勾选的文件")
         commit.addWidget(self.commit_button)
         layout.addLayout(commit)
 
@@ -641,7 +647,7 @@ class Workbench(QMainWindow):
         sections = QListWidget()
         sections.setObjectName("sideList")
         sections.setAccessibleName("设置分类")
-        for name, icon in (("启动", "settings"), ("提交身份", "user")):
+        for name, icon in (("启动", "settings"), ("提交身份", "user"), ("操作音效", "sound")):
             sections.addItem(QListWidgetItem(toolbar_icon(icon), name))
         sections.setCurrentRow(0)
 
@@ -680,8 +686,43 @@ class Workbench(QMainWindow):
         self.identity_scope.setWordWrap(True)
         content.addWidget(self.identity_scope)
         layout.addWidget(identity)
+
+        sounds, content = panel(margins=(14, 12, 14, 12), spacing=8)
+        sounds.setObjectName("settingsCard")
+        content.addWidget(section_title("操作音效", "sound"))
+        self.sound_enabled = QCheckBox("启用提交、推送和拉取音效")
+        self.sound_enabled.setChecked(self.settings.value(_SOUND_ENABLED_SETTING, True, type=bool)
+                                      if self.settings is not None else True)
+        content.addWidget(self.sound_enabled)
+
+        volume_row = QHBoxLayout()
+        volume_row.addWidget(label("音量"))
+        self.sound_volume = QSlider(Qt.Orientation.Horizontal)
+        self.sound_volume.setAccessibleName("操作音效音量")
+        self.sound_volume.setRange(0, 100)
+        self.sound_volume.setPageStep(10)
+        self.sound_volume.setTracking(False)
+        self.sound_volume.setValue(self.settings.value(_SOUND_VOLUME_SETTING, 35, type=int)
+                                   if self.settings is not None else 35)
+        volume_row.addWidget(self.sound_volume, 1)
+        self.sound_level = label("", "quiet")
+        self.sound_level.setMinimumWidth(44)
+        self.sound_level.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        volume_row.addWidget(self.sound_level)
+        self.sound_preview = button("试听", self._play_action_sound, icon_name="sound")
+        volume_row.addWidget(self.sound_preview)
+        content.addLayout(volume_row)
+        self.sound_status = label("", "quiet")
+        self.sound_status.hide()
+        content.addWidget(self.sound_status)
+        self.sound_enabled.toggled.connect(self._update_sound_settings)
+        self.sound_volume.valueChanged.connect(self._update_sound_settings)
+        self.sound_volume.sliderMoved.connect(lambda value: self.sound_level.setText(f"{value}%"))
+        self._update_sound_settings(save=False)
+        layout.addWidget(sounds)
+
         layout.addStretch(1)
-        anchors = (startup, identity)
+        anchors = (startup, identity, sounds)
         sections.currentRowChanged.connect(lambda row: page.ensureWidgetVisible(anchors[row], 0, 10) if row >= 0 else None)
         return sections, page
 
@@ -691,6 +732,38 @@ class Workbench(QMainWindow):
             self.settings.sync()
             if self.settings.status() != QSettings.Status.NoError:
                 self._set_notice("无法保存启动设置。", fail=True)
+
+    def _update_sound_settings(self, _value=None, *, save=True):
+        enabled, volume = self.sound_enabled.isChecked(), self.sound_volume.value()
+        self.sound_volume.setEnabled(enabled)
+        self.sound_preview.setEnabled(enabled and volume > 0)
+        self.sound_level.setText(f"{volume}%")
+        self.sound_status.hide()
+        if save and self.settings is not None:
+            self.settings.setValue(_SOUND_ENABLED_SETTING, enabled)
+            self.settings.setValue(_SOUND_VOLUME_SETTING, volume)
+            self.settings.sync()
+            if self.settings.status() != QSettings.Status.NoError:
+                self._set_notice("无法保存音效设置。", fail=True)
+
+    def _button_with_sound(self, text, action, **options):
+        def clicked():
+            self._play_action_sound()
+            action()
+
+        return button(text, clicked, **options)
+
+    def _play_action_sound(self):
+        volume = self.sound_volume.value()
+        if not self.sound_enabled.isChecked() or not volume or self._sound_pool.activeThreadCount():
+            return
+
+        def finished(_result, error):
+            self.sound_status.setText("无法播放音效，请检查 Windows 音频输出。" if error else "")
+            self.sound_status.setToolTip(str(error) if error else "")
+            self.sound_status.setVisible(error is not None and self.sound_enabled.isChecked())
+
+        self._submit(lambda: play_action_sound(volume), finished, pool=self._sound_pool)
 
     def _submit(self, work, complete, priority=0, *, pool=None):
         self._next_task += 1
@@ -1441,8 +1514,18 @@ class Workbench(QMainWindow):
     def _commit(self):
         repo, head = self.repo, self.data.work.head
         paths = tuple(sorted(self.checked))
-        message = self.message.toPlainText()
-        self._write(lambda: repo.commit_selected(paths, message, head), "已创建提交", after=self.message.clear)
+        dialog = CommitDialog(self, head.branch, len(paths), self.message.toPlainText(), self.collaborators)
+
+        def configure():
+            self._configure_collaborators()
+            dialog.set_collaborators(self.collaborators)
+
+        dialog.configure.clicked.connect(configure)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        author, message = dialog.author(), dialog.commit_message()
+        self._write(lambda: repo.commit_selected(paths, message, head, author=author), "已创建提交",
+                    after=self.message.clear)
 
     def _create_branch(self):
         repo, head = self.repo, self.data.work.head

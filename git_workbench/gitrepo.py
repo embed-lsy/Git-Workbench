@@ -239,6 +239,17 @@ class Commit:
 
 
 @dataclass(frozen=True)
+class CommitAuthor:
+    name: str
+    email: str
+
+    def is_valid(self) -> bool:
+        return (bool(self.name and self.email)
+                and not any(char in "<>" or ord(char) < 32 or ord(char) == 127 for char in self.name + self.email)
+                and not any(char.isspace() for char in self.email))
+
+
+@dataclass(frozen=True)
 class CommitFile:
     path: str
     status: str
@@ -630,14 +641,22 @@ class Repository:
         if result.stdout.strip() != branch.oid:
             raise GitFailure(f"分支 {branch.name} 已变化，请检查列表后重试。", result.output)
 
-    def _verify_identity(self) -> None:
-        for variable in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+    def _verify_identity(self, *, use_default_author: bool = True) -> None:
+        variables = ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT") if use_default_author else ("GIT_COMMITTER_IDENT",)
+        for variable in variables:
             self._git("var", variable, purpose="缺少提交身份，请在「设置」中填写姓名和邮箱。")
 
-    def commit_selected(self, paths: tuple[str, ...], message: str, expected: Head) -> GitResult:
+    def commit_selected(self, paths: tuple[str, ...], message: str, expected: Head,
+                        *, author: CommitAuthor | None = None) -> GitResult:
         state = self._normal(expected, attached=True)
         if not paths or not message.strip():
             raise GitFailure("请勾选文件并填写提交说明。")
+        author_args = ()
+        if author is not None:
+            author = CommitAuthor(author.name.strip(), author.email.strip())
+            if not author.is_valid():
+                raise GitFailure("请选择有效的作者邮箱并填写作者姓名。")
+            author_args = (f"--author={author.name} <{author.email}>",)
         current = {change.path: change for change in state.changes}
         requested = set(paths)
         if not requested <= current.keys():
@@ -650,13 +669,13 @@ class Repository:
                 for path in chosen_paths for candidate in change.paths
             ):
                 raise GitFailure("所选路径涉及同名文件或目录，请一起勾选相关路径后再提交。")
-        self._verify_identity()
+        self._verify_identity(use_default_author=author is None)
         untracked = tuple(change.path for change in selected if change.working == "?")
         if untracked:
             self._git("add", "--intent-to-add", *_PATH_INPUT, input_data=_path_input(untracked),
                       write=True, purpose="无法登记要提交的新文件。")
         return self._git(
-            "commit", "--only", "-m", message.strip(), *_PATH_INPUT, input_data=_path_input(chosen_paths),
+            "commit", "--only", *author_args, "-m", message.strip(), *_PATH_INPUT, input_data=_path_input(chosen_paths),
             write=True, purpose="无法提交选中的文件。",
         )
 

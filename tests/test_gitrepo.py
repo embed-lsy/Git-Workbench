@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from git_workbench.gitrepo import GitFailure, Repository
+from git_workbench.gitrepo import CommitAuthor, GitFailure, Repository
 
 
 class RepositoryFixture:
@@ -89,6 +89,19 @@ class RepositoryTests(RepositoryFixture, unittest.TestCase):
         self.assertEqual(self.git("show", "HEAD:a.txt"), "current a")
         self.assertEqual(self.git("show", "HEAD:b.txt"), "base b")
         self.assertEqual(self.git("show", ":b.txt"), "staged b")
+
+    def test_commit_with_agent_author_records_the_current_committer(self):
+        self.write("module.c", "int driver;")
+        self.write("later.c", "int later;")
+        self.git("add", "later.c")
+        author = CommitAuthor("Firmware Agent", "agent@example.test")
+        self.repo.commit_selected(("module.c",), "Reviewed module\n\n[Agent]", self.head(), author=author)
+        self.assertEqual(self.git("log", "-1", "--format=%an%n%ae%n%cn%n%ce%n%B").splitlines(), [
+            "Firmware Agent", "agent@example.test", "Workbench Test", "workbench@example.test",
+            "Reviewed module", "", "[Agent]",
+        ])
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "later.c")
+        self.assertEqual(self.repo.identity(), ("Workbench Test", "workbench@example.test"))
 
     def test_commit_includes_both_paths_of_staged_rename(self):
         self.write("old.c", "hello")
