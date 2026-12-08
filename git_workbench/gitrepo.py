@@ -1,0 +1,828 @@
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+
+class GitFailure(RuntimeError):
+    def __init__(self, reason: str, details: str = ""):
+        super().__init__(reason)
+        self.details = details
+
+
+class NotRepository(GitFailure):
+    pass
+
+
+@dataclass(frozen=True)
+class GitResult:
+    code: int
+    stdout: str
+    stderr: str
+
+    @property
+    def output(self) -> str:
+        return "\n\n".join(part.strip() for part in (self.stdout, self.stderr) if part.strip())
+
+
+_REPO_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS", "GIT_QUARANTINE_PATH", "GIT_IMPLICIT_WORK_TREE",
+)
+_DIFF_OPTIONS = ("--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short")
+_PATH_INPUT = ("--pathspec-from-file=-", "--pathspec-file-nul")
+_OPERATION_MARKERS = (
+    ("rebase-apply", "变基或应用补丁"), ("rebase-merge", "变基"),
+    ("CHERRY_PICK_HEAD", "拣选提交"), ("REVERT_HEAD", "撤销提交"),
+    ("sequencer", "连续处理提交"), ("BISECT_START", "二分查找"),
+)
+_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_RESERVED_FOLDER = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?", re.I)
+_PREVIEW_LIMIT = 180_000
+
+
+def _decode(data: bytes | None) -> str:
+    return (data or b"").decode("utf-8", errors="replace")
+
+
+def _run(
+    root: Path,
+    *args: str,
+    purpose: str = "Git 操作失败。",
+    allowed: tuple[int, ...] = (0,),
+    write: bool = False,
+    input_data: bytes | None = None,
+    timeout: float | None = None,
+    english: bool = False,
+) -> GitResult:
+    env = os.environ.copy()
+    for name in _REPO_ENV:
+        env.pop(name, None)
+    if not write:
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if english:
+        env["LC_ALL"] = "C"
+    stdin = {"input": input_data} if input_data is not None else {"stdin": subprocess.DEVNULL}
+    try:
+        completed = subprocess.run(
+            ["git", "--no-pager", "--literal-pathspecs", "-c", "i18n.logOutputEncoding=UTF-8",
+             "-c", "color.ui=false", "-C", str(root), *args],
+            **stdin, capture_output=True, env=env, timeout=timeout if timeout is not None else (120 if write else 30),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except FileNotFoundError as error:
+        raise GitFailure("找不到 Git。请确认 Git for Windows 已加入 PATH。", str(error)) from error
+    except subprocess.TimeoutExpired as error:
+        details = GitResult(-1, _decode(error.stdout), _decode(error.stderr)).output
+        raise GitFailure("Git 操作超时。请查看工作区的实际状态后再试。", details) from error
+    except OSError as error:
+        raise GitFailure(purpose, str(error)) from error
+
+    result = GitResult(completed.returncode, _decode(completed.stdout), _decode(completed.stderr))
+    if result.code not in allowed:
+        raise GitFailure(purpose, result.output)
+    return result
+
+
+def _path_input(paths: tuple[str, ...]) -> bytes:
+    return ("\0".join(paths) + "\0").encode("utf-8")
+
+
+def _revision_input(oids: tuple[str, ...]) -> bytes:
+    return ("\n".join(oids) + "\n").encode("ascii")
+
+
+def _preview(text: str) -> str:
+    if len(text) <= _PREVIEW_LIMIT:
+        return text
+    return text[:_PREVIEW_LIMIT] + "\n\n[差异较大，已截断预览]"
+
+
+@dataclass(frozen=True)
+class Head:
+    branch: str | None
+    oid: str | None
+
+
+@dataclass(frozen=True)
+class Remote:
+    name: str
+    push_urls: tuple[str, ...]
+    fetch_urls: tuple[str, ...] = ()
+
+    @property
+    def display_urls(self) -> tuple[str, ...]:
+        return tuple(_redact_remote_urls(url) for url in self.push_urls)
+
+    @property
+    def display_fetch_urls(self) -> tuple[str, ...]:
+        return tuple(_redact_remote_urls(url) for url in self.fetch_urls)
+
+    @property
+    def title(self) -> str:
+        providers = dict.fromkeys(_remote_provider(url) for url in (*self.push_urls, *self.fetch_urls))
+        known = " / ".join(provider for provider in providers if provider)
+        return f"{self.name} · {known}" if known else self.name
+
+
+@dataclass(frozen=True)
+class PushContext:
+    head: Head
+    remotes: tuple[Remote, ...]
+    upstream_remote: str = ""
+    upstream_ref: str = ""
+    preferred_remote: str = ""
+
+
+@dataclass(frozen=True)
+class PushRequest:
+    head: Head
+    remote: Remote
+    branch: str
+    set_upstream: bool
+
+
+@dataclass(frozen=True)
+class PullContext:
+    head: Head
+    remotes: tuple[Remote, ...]
+    upstream_remote: str = ""
+    upstream_ref: str = ""
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    head: Head
+    remote: Remote
+    branch: str
+    allow_merge: bool = False
+
+
+_REMOTE_URL_PATTERN = re.compile(r"(?:https?|ssh|git)://[^\s\"'<>]+", re.IGNORECASE)
+
+
+def _redact_remote_urls(text: str) -> str:
+    def hide(match):
+        scheme, _, rest = match.group().partition("://")
+        address = re.split(r"[?#]", rest, maxsplit=1)[0]
+        host, slash, path = address.partition("/")
+        if scheme.lower() in {"http", "https"} or ("@" in host and ":" in host.rsplit("@", 1)[0]):
+            host = host.rsplit("@", 1)[-1]
+        return f"{scheme}://{host}{slash}{path}"
+
+    return _REMOTE_URL_PATTERN.sub(hide, text)
+
+
+def _remote_provider(url: str) -> str:
+    if "://" in url:
+        try:
+            host = urlsplit(url).hostname or ""
+        except ValueError:
+            return ""
+    else:
+        scp = re.match(r"(?:[^@:/\\]+@)?([^:/\\]+):", url)
+        host = scp[1] if scp else ""
+    return {"github.com": "GitHub", "ssh.github.com": "GitHub", "gitee.com": "Gitee"}.get(host.lower(), "")
+
+
+@dataclass(frozen=True)
+class FileChange:
+    path: str
+    staged: str = "."
+    working: str = "."
+    index_oid: str = ""
+    original: str | None = None
+    conflicted: bool = False
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        return (self.original, self.path) if self.original else (self.path,)
+
+
+@dataclass(frozen=True)
+class WorkState:
+    head: Head
+    changes: tuple[FileChange, ...]
+    operation: str = ""
+    merge_heads: str = ""
+
+
+@dataclass(frozen=True)
+class Branch:
+    name: str
+    oid: str
+
+    @property
+    def ref(self) -> str:
+        return f"refs/heads/{self.name}"
+
+
+@dataclass(frozen=True)
+class Commit:
+    oid: str
+    parents: tuple[str, ...]
+    author: str
+    date: str
+    refs: str
+    subject: str
+    email: str = ""
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class CommitFile:
+    path: str
+    status: str
+    original: str | None = None
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        return (self.original, self.path) if self.original else (self.path,)
+
+
+@dataclass(frozen=True)
+class CommitActivity:
+    commit: Commit
+    files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    work: WorkState
+    branches: tuple[Branch, ...]
+    refs: tuple[tuple[str, str], ...]
+    history: tuple[Commit, ...]
+    limit: int
+    more_history: bool
+
+
+@dataclass(frozen=True)
+class RestorePlan:
+    head: Head
+    target: Commit
+    tree: str
+    files: tuple[tuple[str, str], ...]
+
+
+class Repository:
+    def __init__(self, root: Path, git_dir: Path):
+        self.root = root
+        self.git_dir = git_dir
+
+    @classmethod
+    def open(cls, folder: str | Path) -> Repository:
+        folder = Path(folder)
+        result = _run(
+            folder, "rev-parse", "--show-toplevel", "--absolute-git-dir",
+            allowed=(0, 128), english=True, purpose="无法读取所选文件夹的 Git 仓库。",
+        )
+        if result.code:
+            if result.stderr.startswith("fatal: not a git repository (or any of the parent directories):"):
+                try:
+                    (folder / ".git").lstat()
+                except FileNotFoundError:
+                    raise NotRepository("这个文件夹尚未用 Git 管理。", result.output) from None
+                except OSError as error:
+                    raise GitFailure("无法读取所选文件夹的 .git。", str(error)) from error
+                raise GitFailure("这个文件夹已有 .git，但 Git 无法读取该仓库。", result.output)
+            raise GitFailure("请选择可以打开且含有工作区的 Git 仓库。", result.output)
+        root, git_dir = result.stdout.splitlines()
+        return cls(Path(root), Path(git_dir))
+
+    @classmethod
+    def initialize(cls, folder: str | Path) -> Repository:
+        folder = Path(folder).resolve()
+        try:
+            existing = cls.open(folder)
+        except NotRepository:
+            _run(folder, "init", "--initial-branch=main", write=True, purpose="无法初始化 Git 仓库。")
+            return cls.open(folder)
+        if existing.root.resolve() != folder:
+            raise GitFailure("此文件夹已由上级仓库管理。", str(existing.root))
+        return existing
+
+    @classmethod
+    def create(cls, parent: str | Path, name: str) -> Repository:
+        if (not name or name != name.strip() or name.endswith(".") or name.casefold() == ".git"
+                or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or _RESERVED_FOLDER.fullmatch(name)):
+            raise GitFailure("请输入一个有效的文件夹名称。")
+        folder = Path(parent).resolve() / name
+        try:
+            folder.mkdir()
+        except FileExistsError as error:
+            raise GitFailure("这个文件夹已存在。请用「打开仓库」选择它。", str(error)) from error
+        except OSError as error:
+            raise GitFailure("无法新建文件夹。请检查目录权限。", str(error)) from error
+        try:
+            return cls.initialize(folder)
+        except GitFailure:
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+            raise
+
+    def _git(self, *args: str, **options) -> GitResult:
+        return _run(self.root, *args, **options)
+
+    def state(self) -> WorkState:
+        result = self._git(
+            "status", "--porcelain=v2", "-z", "--branch", "--no-ahead-behind",
+            "--untracked-files=all", purpose="无法读取工作区状态。",
+        )
+        head, changes = _parse_status(result.stdout)
+        for marker, name in _OPERATION_MARKERS:
+            if (self.git_dir / marker).exists():
+                return WorkState(head, changes, name)
+        try:
+            merge_heads = (self.git_dir / "MERGE_HEAD").read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            return WorkState(head, changes)
+        return WorkState(head, changes, "合并", merge_heads)
+
+    def snapshot(self, previous: Snapshot | None, limit: int) -> Snapshot:
+        work = self.state()
+        data = self._git(
+            "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads", "refs/tags",
+            purpose="无法读取分支和标签。",
+        ).stdout
+        refs = tuple(tuple(line.split("\0", 1)) for line in data.splitlines() if line)
+        if previous and (work.head, refs, limit) == (previous.work.head, previous.refs, previous.limit):
+            return replace(previous, work=work)
+        branches = tuple(Branch(ref[11:], oid) for ref, oid in refs if ref.startswith("refs/heads/"))
+        history = self._history(work.head.oid, limit + 1) if work.head.oid or refs else ()
+        return Snapshot(work, branches, refs, history[:limit], limit, len(history) > limit)
+
+    def _history(self, head: str | None, limit: int) -> tuple[Commit, ...]:
+        return self._read_commits(
+            f"--max-count={limit}", "--branches", "--tags", "--decorate=short",
+            "--decorate-refs=HEAD", "--decorate-refs=refs/heads/*", "--decorate-refs=refs/tags/*",
+            *([head] if head else []),
+        )
+
+    def _read_commits(self, *args: str, input_data: bytes | None = None) -> tuple[Commit, ...]:
+        entries = self._git(
+            "log", "-z", "--topo-order", "--no-notes", "--no-show-signature",
+            "--format=%H%x00%P%x00%an%x00%as%x00%D%x00%s%x00%aE%x00%B",
+            *args, "--", input_data=input_data, purpose="无法读取提交历史。",
+        ).stdout.removesuffix("\0").split("\0")
+        if entries == [""]:
+            return ()
+        return tuple(
+            Commit(oid, tuple(parents.split()), author, date, refs, subject, email, message)
+            for oid, parents, author, date, refs, subject, email, message
+            in zip(*(iter(entries),) * 8, strict=True)
+        )
+
+    def commit_activity(self, tips: tuple[str, ...], start: str, end: str) -> tuple[CommitActivity, ...]:
+        if not tips:
+            return ()
+        reachable = self._read_commits("--stdin", input_data=_revision_input(tips))
+        commits = [item for item in reachable if start <= item.date <= end]
+        ordinary = tuple(item.oid for item in commits if len(item.parents) < 2)
+        paths = {}
+        if ordinary:
+            output = self._git(
+                "log", "--stdin", "--no-walk=unsorted", "--root", "--no-notes", "--no-show-signature",
+                "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z",
+                "--format=tformat:%x00%H", "--", input_data=_revision_input(ordinary),
+                purpose="无法读取统计范围内的变更文件。", timeout=90,
+            ).stdout
+            for entry in output.strip("\0").split("\0\0"):
+                oid, _, names = entry.partition("\0")
+                if names:
+                    paths[oid] = tuple(names.removeprefix("\n").split("\0"))
+        return tuple(CommitActivity(item, paths.get(item.oid, ())) for item in commits)
+
+    def commit_files(self, commit: Commit) -> tuple[CommitFile, ...]:
+        output = self._git(
+            "show", "--format=", "--no-notes", "--no-show-signature", "--name-status",
+            "--find-renames", "--diff-merges=first-parent", "-z", commit.oid, "--",
+            purpose="无法读取提交的变更文件。",
+        ).stdout
+        fields = iter(output.rstrip("\0").split("\0"))
+        files = []
+        for code in fields:
+            if code:
+                path = next(fields)
+                files.append(CommitFile(next(fields), code[0], path) if code[0] in "RC" else CommitFile(path, code[0]))
+        return tuple(files)
+
+    def file_stamp(self, change: FileChange) -> tuple:
+        result = []
+        for path in change.paths:
+            try:
+                info = (self.root / path).lstat()
+                result.append((info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_mode))
+            except FileNotFoundError:
+                result.append(None)
+        return tuple(result)
+
+    def file_diff(self, change: FileChange) -> str:
+        sections = []
+        if change.staged != "." and not change.conflicted:
+            cached = self._git("diff", "--cached", *_DIFF_OPTIONS, "--", *change.paths).stdout
+            if cached:
+                sections.append("已暂存\n\n" + cached.strip("\n"))
+        if change.working == "?":
+            diff = self._git(
+                "diff", "--no-index", *_DIFF_OPTIONS, "--", "/dev/null", change.path,
+                allowed=(0, 1), purpose="无法读取未跟踪文件的差异。",
+            )
+            if diff.code == 1 and not diff.stdout and diff.stderr:
+                raise GitFailure("无法读取未跟踪文件的差异。", diff.output)
+            sections.append("未跟踪\n\n" + (diff.stdout.strip("\n") or "空文件"))
+        elif change.working != "." or change.conflicted:
+            working = self._git("diff", *_DIFF_OPTIONS, "--", *change.paths).stdout
+            if working:
+                label = "合并冲突" if change.conflicted else "未暂存"
+                sections.append(label + "\n\n" + working.strip("\n"))
+        return _preview("\n\n".join(sections)) or "此文件暂无可显示的文本差异。"
+
+    def commit_diff(self, commit: Commit, paths: tuple[str, ...] = ()) -> str:
+        return _preview(self._git(
+            "show", *_DIFF_OPTIONS, "--find-renames", "--diff-merges=first-parent",
+            "--format=fuller", commit.oid, "--", *paths,
+            purpose="无法读取这次提交的改动。",
+        ).stdout)
+
+    def remotes(self) -> tuple[Remote, ...]:
+        output = self._git("remote", "--verbose", purpose="无法读取远程仓库。").stdout
+        fetch: dict[str, list[str]] = {}
+        push: dict[str, list[str]] = {}
+        for line in output.splitlines():
+            name, tab, endpoint = line.partition("\t")
+            url, _, direction = endpoint.rpartition(" ")
+            if tab and direction in ("(fetch)", "(push)"):
+                urls = fetch if direction == "(fetch)" else push
+                urls.setdefault(name, []).append(url)
+        return tuple(Remote(name, tuple(push.get(name, ())), tuple(fetch.get(name, ())))
+                     for name in dict.fromkeys((*push, *fetch)))
+
+    def add_remote(self, name: str, url: str) -> GitResult:
+        name, url = name.strip(), url.strip()
+        if not name or name.startswith("-") or any(char.isspace() for char in name):
+            raise GitFailure("请输入有效的远程名称，例如 github 或 gitee。")
+        if not url or url.startswith("-") or any(ord(char) < 32 for char in url):
+            raise GitFailure("请输入远程仓库的 HTTPS 或 SSH 地址。")
+        if _redact_remote_urls(url) != url:
+            raise GitFailure("请使用干净的仓库地址。登录凭据由 Git 凭据助手或 SSH 管理。")
+        try:
+            return self._git("remote", "add", "--", name, url, write=True, purpose=f"无法添加远程 {name}。")
+        except GitFailure as error:
+            raise GitFailure(str(error), _redact_remote_urls(error.details)) from error
+
+    def push_context(self, head: Head) -> PushContext:
+        if not head.branch or not head.oid:
+            raise GitFailure("请切换到已有提交的本地分支。")
+        remotes = tuple(remote for remote in self.remotes() if remote.push_urls)
+        if not remotes:
+            return PushContext(head, ())
+        values = self._git(
+            "for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(push:remotename)",
+            f"refs/heads/{head.branch}", purpose="无法读取分支的上游配置。",
+        ).stdout.rstrip("\r\n")
+        if not values:
+            raise GitFailure("当前分支已变化，请刷新后重试。")
+        upstream, upstream_ref, preferred = values.split("\0")
+        return PushContext(head, remotes, upstream, upstream_ref, preferred)
+
+    def push_branch(self, request: PushRequest) -> GitResult:
+        head, remote = request.head, request.remote
+        branch = request.branch.strip().removeprefix("refs/heads/")
+        if not head.branch or not head.oid:
+            raise GitFailure("请切换到已有提交的本地分支。")
+        if not branch or branch.startswith("-"):
+            raise GitFailure("请输入有效的远程分支名。")
+        destination = f"refs/heads/{branch}"
+        if branch != head.branch:
+            self._git("check-ref-format", destination, purpose="目标分支名不符合 Git 规则。")
+        if not any(entry.name == remote.name and entry.push_urls == remote.push_urls for entry in self.remotes()):
+            raise GitFailure(f"远程 {remote.name} 的推送地址已变化，请重新确认。")
+        self._normal(head, attached=True)
+        # Git needs a named source branch to set its upstream. A standalone push can pin the exact commit.
+        source = f"refs/heads/{head.branch}" if request.set_upstream else head.oid
+        tracking = ["--set-upstream"] if request.set_upstream else []
+        try:
+            result = self._git(
+                "push", "--porcelain", "--no-force", "--no-mirror", "--no-follow-tags", "--recurse-submodules=no",
+                *tracking, "--", remote.name, f"{source}:{destination}", write=True, timeout=600,
+                purpose=f"推送 {remote.name}/{branch} 未全部完成。请查看操作详情。",
+            )
+        except GitFailure as error:
+            details = _redact_remote_urls(error.details)
+            output = details.lower()
+            reason = str(error)
+            if "non-fast-forward" in output or "fetch first" in output:
+                reason = f"远程 {remote.name}/{branch} 有新提交。请先拉取，再重新推送。"
+            elif any(message in output for message in (
+                "authentication failed", "permission denied (publickey)", "could not read username",
+                "terminal prompts disabled", "invalid username", "http basic: access denied", "returned error: 403",
+            )):
+                reason = "Git 认证或授权失败。请检查 Git 凭据管理器、SSH 密钥和仓库访问权限。"
+            raise GitFailure(reason, details) from error
+        return replace(result, stdout=_redact_remote_urls(result.stdout), stderr=_redact_remote_urls(result.stderr))
+
+    def pull_context(self, head: Head) -> PullContext:
+        self._pull_ready(head)
+        remotes = tuple(remote for remote in self.remotes() if remote.fetch_urls)
+        if not remotes:
+            return PullContext(head, ())
+        upstream, upstream_ref = (
+            self._git("config", "--get", f"branch.{head.branch}.{key}", allowed=(0, 1),
+                      purpose="无法读取分支的上游配置。").stdout.rstrip("\r\n")
+            for key in ("remote", "merge")
+        )
+        return PullContext(head, remotes, upstream, upstream_ref)
+
+    def _pull_ready(self, head: Head) -> None:
+        if self._normal(head, attached=True).changes:
+            raise GitFailure("工作区有未提交的改动。请先处理改动，再拉取。")
+
+    def _check_fetch_remote(self, remote: Remote) -> None:
+        if not remote.fetch_urls or not any(entry.name == remote.name and entry.fetch_urls == remote.fetch_urls
+                                            for entry in self.remotes()):
+            raise GitFailure(f"远程 {remote.name} 的拉取地址已变化，请重新确认。")
+
+    def pull_branch(self, request: PullRequest) -> GitResult:
+        head, remote = request.head, request.remote
+        branch = request.branch.strip().removeprefix("refs/heads/")
+        if not branch or branch.startswith("-"):
+            raise GitFailure("请输入有效的远程分支名。")
+        source = f"refs/heads/{branch}"
+        target = f"{remote.name}/{branch}"
+        self._git("check-ref-format", source, purpose="来源分支名不符合 Git 规则。")
+        self._check_fetch_remote(remote)
+        self._pull_ready(head)
+
+        # This ref pins the fetched commit even if another tool rewrites FETCH_HEAD.
+        temporary = f"refs/git-workbench/pull/{uuid4().hex}"
+        fetched_output = ""
+        try:
+            fetched = self._git(
+                "fetch", "--no-tags", "--no-prune", "--no-prune-tags", "--no-recurse-submodules",
+                "--no-write-fetch-head", "--no-auto-maintenance", "--",
+                remote.name, f"{source}:{temporary}", write=True, timeout=600,
+                purpose=f"无法从 {target} 拉取。请查看操作详情。",
+            )
+            fetched_output = _redact_remote_urls(fetched.output)
+            oid = self._git("rev-parse", "--verify", f"{temporary}^{{commit}}").stdout.strip()
+            self._check_fetch_remote(remote)
+            if not head.oid:
+                paths = self._git("ls-tree", "-r", "-z", "--name-only", oid).stdout.split("\0")
+                self._protect_ignored((path for path in paths if path), "拉取会覆盖被 Git 忽略的本地文件。已停止拉取。")
+            self._pull_ready(head)
+            options = ("--ff", "-m", f"合并 {target} 到 {head.branch}") if request.allow_merge else ("--ff-only",)
+            merged = self._merge_ref(oid, f"无法将 {target} 拉取到 {head.branch}。", "--no-squash", "--commit", *options)
+        except GitFailure as error:
+            message = str(error)
+            details = _redact_remote_urls(error.details)
+            if "not possible to fast-forward" in details.casefold() and not request.allow_merge:
+                message = "本地和远程分支已分叉。确认需要合并时，可在拉取窗口勾选允许合并。"
+            elif any(phrase in details.casefold() for phrase in (
+                "authentication failed", "permission denied (publickey)", "could not read username",
+                "terminal prompts disabled", "returned error: 403",
+            )):
+                message = "Git 认证或授权失败。请检查 Git 凭据管理器、SSH 密钥和仓库访问权限。"
+            raise GitFailure(message, "\n\n".join(filter(None, (fetched_output, details)))) from error
+        finally:
+            self._git("update-ref", "-d", temporary, write=True, allowed=(0, 1, 128))
+
+        return GitResult(0, _redact_remote_urls(merged.stdout),
+                         "\n\n".join(filter(None, (fetched_output, _redact_remote_urls(merged.stderr)))))
+
+
+    def identity(self) -> tuple[str, str]:
+        return tuple(
+            self._git("config", "--get", key, allowed=(0, 1)).stdout.rstrip("\r\n")
+            for key in ("user.name", "user.email")
+        )
+
+    def save_identity(self, name: str, email: str) -> GitResult:
+        if any(not value.strip() or any(ord(char) < 32 for char in value) for value in (name, email)):
+            raise GitFailure("请填写有效的提交姓名和邮箱。")
+        for key, value in (("user.name", name.strip()), ("user.email", email.strip())):
+            self._git("config", "--local", "--replace-all", "--", key, value,
+                      write=True, purpose="无法保存当前仓库的提交身份。")
+        return GitResult(0, "", "")
+
+    def _normal(self, expected: Head, *, attached: bool = False) -> WorkState:
+        current = self.state()
+        if current.head != expected:
+            raise GitFailure("当前分支或提交已变化，请检查界面后重试。")
+        if current.operation or any(change.conflicted for change in current.changes):
+            raise GitFailure(f"当前仓库正在处理{current.operation or '冲突'}，请先完成或取消。")
+        if attached and not current.head.branch:
+            raise GitFailure("当前 HEAD 未指向分支，请先切换或新建并切换分支。")
+        return current
+
+    def _check_branch(self, branch: Branch) -> None:
+        result = self._git("rev-parse", "--verify", branch.ref, allowed=(0, 128))
+        if result.stdout.strip() != branch.oid:
+            raise GitFailure(f"分支 {branch.name} 已变化，请检查列表后重试。", result.output)
+
+    def _verify_identity(self) -> None:
+        for variable in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+            self._git("var", variable, purpose="缺少提交身份，请在「设置」中填写姓名和邮箱。")
+
+    def commit_selected(self, paths: tuple[str, ...], message: str, expected: Head) -> GitResult:
+        state = self._normal(expected, attached=True)
+        if not paths or not message.strip():
+            raise GitFailure("请勾选文件并填写提交说明。")
+        current = {change.path: change for change in state.changes}
+        requested = set(paths)
+        if not requested <= current.keys():
+            raise GitFailure("所选文件的状态已变化，请检查工作区后再提交。")
+        selected = [current[path] for path in paths]
+        chosen_paths = tuple(dict.fromkeys(path for change in selected for path in change.paths))
+        for change in state.changes:
+            if change.path not in requested and any(
+                candidate == path or candidate.startswith(path.rstrip("/") + "/")
+                for path in chosen_paths for candidate in change.paths
+            ):
+                raise GitFailure("所选路径涉及同名文件或目录，请一起勾选相关路径后再提交。")
+        self._verify_identity()
+        untracked = tuple(change.path for change in selected if change.working == "?")
+        if untracked:
+            self._git("add", "--intent-to-add", *_PATH_INPUT, input_data=_path_input(untracked),
+                      write=True, purpose="无法登记要提交的新文件。")
+        return self._git(
+            "commit", "--only", "-m", message.strip(), *_PATH_INPUT, input_data=_path_input(chosen_paths),
+            write=True, purpose="无法提交选中的文件。",
+        )
+
+    def create_branch(self, name: str, switch: bool, expected: Head) -> GitResult:
+        self._normal(expected)
+        if not expected.oid:
+            raise GitFailure("请先创建仓库的第一次提交。")
+        if not name or name.startswith("-"):
+            raise GitFailure("请输入有效的分支名。")
+        valid = self._git("check-ref-format", "--branch", name, purpose="这个分支名不符合 Git 的规则。")
+        if valid.stdout.strip() != name:
+            raise GitFailure("请输入分支名称。")
+        if switch:
+            return self._git(
+                "switch", "--no-track", "--no-overwrite-ignore", "--no-recurse-submodules", "-c", name, expected.oid,
+                write=True, purpose=f"无法创建并切换到 {name}。",
+            )
+        return self._git("branch", "--no-track", "--", name, expected.oid,
+                         write=True, purpose=f"无法创建分支 {name}。")
+
+    def switch_branch(self, branch: Branch, expected: Head) -> GitResult:
+        self._normal(expected)
+        self._check_branch(branch)
+        return self._git(
+            "switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", "--", branch.name,
+            write=True, purpose=f"无法切换到 {branch.name}。",
+        )
+
+    def merge_branch(self, branch: Branch, expected: Head) -> GitResult:
+        state = self._normal(expected, attached=True)
+        self._check_branch(branch)
+        if state.changes:
+            raise GitFailure("请先处理工作区的未提交改动，再合并分支。")
+        if branch.name == expected.branch or not expected.oid:
+            raise GitFailure("请选择另一个本地分支作为合并来源。")
+        return self._merge_ref(branch.ref, f"无法将 {branch.name} 合并到 {expected.branch}。")
+
+    def _merge_ref(self, source: str, failure: str, *options: str) -> GitResult:
+        result = self._git(
+            "merge", "--no-edit", "--no-autostash", "--no-overwrite-ignore", *options, "--", source,
+            write=True, allowed=(0, 1), english=True, purpose=failure,
+        )
+        if result.code:
+            state = self.state()
+            if state.merge_heads and any(change.conflicted for change in state.changes):
+                raise GitFailure("合并遇到冲突。请处理冲突文件，或取消合并。", result.output)
+            raise GitFailure(failure, result.output)
+        return result
+
+    def _merging(self, expected: WorkState) -> WorkState:
+        state = self.state()
+        if not expected.merge_heads or (state.head, state.merge_heads) != (expected.head, expected.merge_heads):
+            raise GitFailure("当前合并状态已变化，请检查工作区。")
+        return state
+
+    def mark_resolved(self, path: str, expected: WorkState) -> GitResult:
+        if not any(change.path == path and change.conflicted for change in self._merging(expected).changes):
+            raise GitFailure("这个文件当前没有待标记的冲突。")
+        return self._git("add", "-A", "--", path, write=True, purpose=f"无法标记 {path} 已解决。")
+
+    def finish_merge(self, expected: WorkState) -> GitResult:
+        if any(change.conflicted for change in self._merging(expected).changes):
+            raise GitFailure("还有未解决的冲突文件。")
+        self._verify_identity()
+        return self._git("commit", "--no-edit", write=True, purpose="无法创建合并提交。")
+
+    def abort_merge(self, expected: WorkState) -> GitResult:
+        self._merging(expected)
+        return self._git("merge", "--abort", write=True, purpose="无法取消合并。")
+
+    def delete_branch(self, branch: Branch, expected: Head) -> GitResult:
+        self._normal(expected, attached=True)
+        self._check_branch(branch)
+        if branch.name == expected.branch or not expected.oid:
+            raise GitFailure("请选择已经合并到当前分支的另一个本地分支。")
+        merged = self._git("merge-base", "--is-ancestor", branch.oid, expected.oid, allowed=(0, 1))
+        if merged.code:
+            raise GitFailure(f"{branch.name} 尚未合并到 {expected.branch}，无法删除。")
+        return self._git("branch", "-d", "--", branch.name, write=True,
+                         purpose=f"Git 无法安全删除 {branch.name}。")
+
+    def plan_restore(self, commit: Commit, expected: Head) -> RestorePlan:
+        self._restore_ready(expected)
+        if not _OID.fullmatch(commit.oid):
+            raise GitFailure("请选择历史中的有效提交。")
+        tree = self._git("rev-parse", "--verify", f"{commit.oid}^{{tree}}", purpose="无法读取目标版本。").stdout.strip()
+        diff = self._git("diff", "--name-status", "--no-renames", "-z", expected.oid, commit.oid, "--").stdout
+        fields = diff.removesuffix("\0").split("\0") if diff else []
+        return RestorePlan(expected, commit, tree, tuple(zip(fields[0::2], fields[1::2], strict=True)))
+
+    def _restore_ready(self, expected: Head) -> None:
+        state = self._normal(expected, attached=True)
+        if not expected.oid:
+            raise GitFailure("当前分支还没有提交。")
+        if state.changes:
+            raise GitFailure("工作区有未提交的改动。请先处理改动，再恢复旧版本。")
+
+    def _protect_ignored(self, paths: Iterable[str], failure: str) -> None:
+        def worktree_path(path: str) -> PurePosixPath:
+            return PurePosixPath(os.path.normcase(path).replace(os.sep, "/"))
+
+        targets = {worktree_path(path) for path in paths}
+        if not targets:
+            return
+        directories = {parent for path in targets for parent in path.parents}
+        ignored = self._git(
+            "ls-files", "--others", "--ignored", "--exclude-standard", "-z",
+            purpose="无法检查被 Git 忽略的本地文件。",
+        ).stdout
+        collisions = []
+        for path in ignored.split("\0"):
+            if not path:
+                continue
+            candidate = worktree_path(path)
+            if candidate in targets or candidate in directories or any(parent in targets for parent in candidate.parents):
+                collisions.append(path)
+        if collisions:
+            raise GitFailure(failure, "\n".join(collisions))
+
+    def restore(self, plan: RestorePlan) -> GitResult:
+        self._restore_ready(plan.head)
+        if not plan.files:
+            return GitResult(0, "当前文件已经与所选版本一致。", "")
+        self._verify_identity()
+        self._protect_ignored((path for kind, path in plan.files if kind != "D"),
+                              "恢复会覆盖被 Git 忽略的本地文件。已停止恢复。")
+        self._git(
+            "read-tree", "-m", "-u", "--no-recurse-submodules", plan.head.oid, plan.target.oid,
+            write=True, purpose="Git 无法安全切换文件到目标版本。请查看受影响的路径。",
+        )
+        try:
+            tree = self._git("write-tree", write=True).stdout.strip()
+            if tree != plan.tree or self.state().head != plan.head:
+                raise GitFailure("恢复期间仓库状态发生变化，请检查暂存区和工作区。")
+            result = self._git("commit", "-m", f"恢复到 {plan.target.oid}", write=True)
+        except GitFailure as error:
+            raise GitFailure("文件已写入工作区，恢复提交未完成。请检查工作区和暂存区。",
+                             error.details or str(error)) from error
+        saved_tree = self._git("rev-parse", "--verify", "HEAD^{tree}").stdout.strip()
+        if saved_tree != plan.tree:
+            raise GitFailure("恢复提交已创建，但最终提交内容与目标版本存在差异。", result.output)
+        return result
+
+
+def _parse_status(data: str) -> tuple[Head, tuple[FileChange, ...]]:
+    branch = oid = None
+    changes: dict[str, FileChange] = {}
+    records = iter(data.split("\0"))
+    for record in records:
+        if record.startswith("# branch.head "):
+            value = record.removeprefix("# branch.head ")
+            branch = None if value == "(detached)" else value
+        elif record.startswith("# branch.oid "):
+            value = record.removeprefix("# branch.oid ")
+            oid = None if value == "(initial)" else value
+        elif record.startswith("1 "):
+            _, xy, _, _, _, _, _, index_oid, path = record.split(" ", 8)
+            changes[path] = FileChange(path, xy[0], xy[1], index_oid)
+        elif record.startswith("2 "):
+            _, xy, _, _, _, _, _, index_oid, _, path = record.split(" ", 9)
+            changes[path] = FileChange(path, xy[0], xy[1], index_oid, original=next(records))
+        elif record.startswith("u "):
+            fields = record.split(" ", 10)
+            path = fields[10]
+            changes[path] = FileChange(path, fields[1][0], fields[1][1], "/".join(fields[7:10]), conflicted=True)
+        elif record.startswith("? "):
+            path = record[2:]
+            changes[path] = replace(changes[path], working="?") if path in changes else FileChange(path, working="?")
+    return Head(branch, oid), tuple(changes.values())

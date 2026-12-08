@@ -1,0 +1,610 @@
+import os
+import tempfile
+import time
+import unittest
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+from threading import Event
+from unittest.mock import Mock, patch
+
+from PySide6.QtCore import QPoint, QSettings, QTimer, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QPushButton
+
+from git_workbench.collaboration import Collaborators
+from git_workbench.gitrepo import (
+    Branch, Commit, CommitActivity, CommitFile, FileChange, GitFailure, GitResult, Head, NotRepository, PullContext, PullRequest,
+    PushContext, PushRequest, Remote, Repository, RestorePlan, Snapshot, WorkState,
+)
+from git_workbench.recent_projects import RecentProjects
+from git_workbench.remote_dialogs import RemoteDialog
+from git_workbench.ui import Workbench
+from git_workbench.widgets import DiffView
+
+
+def commit(digit, subject, *parents):
+    return Commit(digit * 40, tuple(parent.oid for parent in parents), "Workbench Test", "2026-01-01", "", subject)
+
+
+class UserFlowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setStyle("Fusion")
+
+    def setUp(self):
+        self.window = Workbench()
+        self.window.timer.setInterval(40)
+        self.addCleanup(self.close_window)
+        self.window.show()
+        self.repo = Mock(spec=Repository)
+        self.repo.root = Path("firmware-demo")
+        self.repo.snapshot.side_effect = lambda *_: self.snapshot
+        self.repo.file_diff.side_effect = lambda _: self.preview
+        self.repo.file_stamp.side_effect = lambda _: (self.preview,)
+        self.repo.commit_files.return_value = ()
+        self.repo.commit_activity.return_value = ()
+        self.repo.commit_diff.return_value = "diff --git a/driver.c b/driver.c"
+
+    def close_window(self):
+        self.window.timer.stop()
+        self.window._pool.waitForDone()
+        self.window._statistics_pool.waitForDone()
+        self.app.processEvents()
+        self.window.close()
+        self.window._pool.waitForDone()
+
+    def show_state(self, name, history, changes=(), preview=""):
+        head = Head(name, history[0].oid)
+        self.preview = preview
+        self.snapshot = Snapshot(WorkState(head, changes), (Branch(name, head.oid),), (), history, 200, False)
+        return head
+
+    def wait_for(self, condition, expected):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if condition():
+                return
+            self.app.processEvents()
+            time.sleep(0.02)
+        self.fail(f"Timed out: {expected}. Last status: {self.window.notice.text()}")
+
+    def test_recent_project_menu_opens_below_picker_with_dark_edges(self):
+        for name in ("one", "two", "three"):
+            self.window.recent_projects.remember(Path(tempfile.gettempdir()) / name)
+        self.window._update_project_picker()
+        self.window._enable()
+        picker = self.window.project_picker
+        picker.setCurrentIndex(1)
+        picker.showPopup()
+        self.app.processEvents()
+        try:
+            popup = picker.view().window()
+            self.assertTrue(popup.isVisible())
+            self.assertGreaterEqual(popup.mapToGlobal(QPoint()).y(),
+                                    picker.mapToGlobal(QPoint(0, picker.height() - 1)).y())
+            rendered = popup.grab().toImage()
+            self.assertLess(rendered.pixelColor(1, 1).lightness(), 100)
+            QTest.keyClick(picker.view(), Qt.Key.Key_Escape)
+            self.assertFalse(popup.isVisible())
+            picker.showPopup()
+            self.app.processEvents()
+            outside = self.window.nav.button(0)
+            QTest.mouseClick(popup, Qt.MouseButton.LeftButton,
+                             pos=popup.mapFromGlobal(outside.mapToGlobal(outside.rect().center())))
+            self.assertFalse(popup.isVisible())
+            self.assertEqual(picker.currentIndex(), 1)
+        finally:
+            picker.hidePopup()
+
+    def test_editor_tabs_can_close_and_reopen_from_the_activity_bar(self):
+        tabs = self.window.tabs
+        tab_bar = tabs.tabBar()
+        closer = tab_bar.tabButton(0, tab_bar.ButtonPosition.RightSide)
+        self.assertIsNotNone(closer)
+        QTest.mouseClick(closer, Qt.MouseButton.LeftButton)
+        self.assertFalse(tabs.isTabVisible(0))
+        QTest.mouseClick(self.window.nav.button(0), Qt.MouseButton.LeftButton)
+        self.assertTrue(tabs.isTabVisible(0))
+        self.assertEqual(tabs.currentIndex(), 0)
+
+        # Closing the last visible tab shows the editor background.
+        self.app.processEvents()
+        for _ in range(tabs.count()):
+            QTest.keyClick(self.window, Qt.Key.Key_W, Qt.KeyboardModifier.ControlModifier)
+        self.assertFalse(tabs.isVisible())
+        self.assertTrue(self.window.editor_empty.isVisible())
+        first = self.window.backdrop.grab().toImage()
+        QTest.qWait(220)
+        self.assertNotEqual(first, self.window.backdrop.grab().toImage())
+
+        QTest.mouseClick(self.window.nav.button(0), Qt.MouseButton.LeftButton)
+        self.assertTrue(tabs.isVisible())
+        self.assertTrue(tabs.isTabVisible(0))
+        self.assertEqual(tabs.currentIndex(), 0)
+        self.assertEqual(self.window.page_title.text(), "源代码管理")
+
+    def test_switching_from_settings_repaints_the_remote_table_over_the_background(self):
+        window = self.window
+        window.tabs.setCurrentIndex(4)
+        QTest.qWait(220)
+        checkbox = window.auto_open
+        marker = QLabel(checkbox.parentWidget())
+        marker.setStyleSheet("background: #ff0000;")
+        marker.setGeometry(checkbox.x(), checkbox.y(), 170, checkbox.height())
+        marker.show()
+        QTest.qWait(40)
+        position = marker.mapTo(window, marker.rect().center())
+
+        def frame():
+            if self.app.platformName() == "windows":
+                return window.screen().grabWindow(window.winId()).toImage()
+            return window.grab().toImage()
+
+        def color_at_marker():
+            image = frame()
+            scale = image.devicePixelRatio()
+            return image.pixelColor(round(position.x() * scale), round(position.y() * scale))
+
+        self.assertGreater(color_at_marker().red(), 200)
+        window.tabs.setCurrentIndex(3)
+        self.app.processEvents()
+        self.assertFalse(marker.isVisible())
+        pixel = color_at_marker()
+        self.assertLess(pixel.red() - pixel.blue(), 25, "The red settings marker is visible on the remote page")
+
+        viewport = window.remote_table.viewport()
+        center = viewport.mapTo(window, viewport.rect().center())
+
+        def table_background():
+            image = frame()
+            scale = image.devicePixelRatio()
+            return image.copy(round(center.x() * scale) - 30, round(center.y() * scale) - 30, 60, 60)
+
+        QTest.qWait(300)
+        first = table_background()
+        QTest.qWait(360)
+        self.assertNotEqual(first, table_background(), "The remote table masks the animated background")
+
+    def test_open_commit_external_refresh_and_restore_through_window(self):
+        path = "firmware/driver.c"
+        change = FileChange(path, working="M")
+        baseline = commit("a", "board booted")
+        committed = commit("b", "Commit from window", baseline)
+        initial = self.show_state("main", (baseline,), (change,), "+checked edit")
+        with patch.object(Repository, "open", return_value=self.repo), patch.object(
+            QFileDialog, "getExistingDirectory", return_value="firmware-demo",
+        ):
+            QTest.mouseClick(self.window.open_button, Qt.MouseButton.LeftButton)
+            self.wait_for(lambda: self.window.files.topLevelItemCount() == 1, "open repository")
+
+        def save_checked(*_):
+            self.show_state("main", (committed, baseline))
+            return GitResult(0, "", "")
+
+        self.repo.commit_selected.side_effect = save_checked
+        self.window.files.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
+        self.window.message.setPlainText(committed.subject)
+        self.assertTrue(self.window.commit_button.isEnabled())
+        QTest.mouseClick(self.window.commit_button, Qt.MouseButton.LeftButton)
+        self.wait_for(lambda: self.window.data.history[0] == committed, "commit button refresh")
+        self.repo.commit_selected.assert_called_once_with((path,), committed.subject, initial)
+
+        self.show_state("agent/driver", (committed, baseline), (change,), "+agent edit")
+        self.wait_for(lambda: self.window.head_badge.text() == "agent/driver · HEAD bbbbbbbb" and
+                      self.window.files.topLevelItemCount() == 1, "external branch and file overview")
+        self.repo.file_diff.assert_not_called()
+        self.assertEqual(self.window.files.topLevelItem(0).text(1), path)
+        QTest.mouseClick(self.window.work_review.details_button, Qt.MouseButton.LeftButton)
+        self.wait_for(lambda: "+agent edit" in self.window.file_diff.toPlainText(), "open the selected file diff")
+        self.preview = "+second edit"
+        self.wait_for(lambda: "+second edit" in self.window.file_diff.toPlainText(), "edit with same status")
+
+        agent = commit("c", "Agent commit", committed)
+        head = self.show_state("agent/driver", (agent, committed, baseline))
+        self.wait_for(lambda: self.window.data.history[0] == agent and
+                      not self.window.data.work.changes, "external commit")
+        self.assertEqual(self.window.work_review.currentIndex(), 0)
+        plan = RestorePlan(head, baseline, "e" * 40, (("M", path),))
+        self.repo.plan_restore.return_value = plan
+        restored = commit("d", "恢复到基线", agent)
+
+        def save_restore(_):
+            self.show_state("agent/driver", (restored, agent, committed, baseline))
+            return GitResult(0, "", "")
+
+        self.repo.restore.side_effect = save_restore
+        self.window.tabs.setCurrentIndex(1)
+        self.window.history.setCurrentItem(self.window.history.topLevelItem(2))
+        confirmations = []
+
+        def confirm(dialog):
+            confirmations.append(dialog.findChild(DiffView).toPlainText())
+            accept = next(button for button in dialog.findChildren(QPushButton) if button.text() == "确认恢复")
+            accept.click()
+            return dialog.result()
+
+        with patch.object(QDialog, "exec", new=confirm):
+            QTest.mouseClick(self.window.restore_button, Qt.MouseButton.LeftButton)
+            self.wait_for(lambda: self.window.data.history[0] == restored, "restore button refresh")
+        self.assertEqual(confirmations, [f"修改   {path}"])
+        self.repo.plan_restore.assert_called_once_with(baseline, head)
+        self.repo.restore.assert_called_once_with(plan)
+        self.assertEqual(self.window._historical(), restored)
+        self.assertIn(restored.oid[:8], self.window.restore_feedback.text())
+        self.assertIn("当前 HEAD", self.window.history.currentItem().text(2))
+
+    def test_collaborator_lanes_statistics_and_file_first_commit_review(self):
+        day = date.today().isoformat()
+        base = replace(commit("a", "基线"), email="me@example.test", date=day)
+        agent = replace(commit("b", "加驱动", base), email="agent@example.test", date=day)
+        head = replace(commit("c", "补接线", agent), email="me@example.test", date=day)
+        self.show_state("main", (head, agent, base))
+        self.repo.commit_files.return_value = (CommitFile("src/driver.c", "M"), CommitFile("README.md", "A"))
+        self.repo.commit_activity.return_value = (
+            CommitActivity(head, ("src/driver.c", "README.md")),
+            CommitActivity(agent, ("src/driver.c", "src/session.c")),
+            CommitActivity(base, ("README.md",)),
+        )
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.data is not None, "open project")
+        self.window._save_collaborators(Collaborators(frozenset({"me@example.test"}), frozenset({"agent@example.test"})))
+        self.window.nav.button(1).click()
+        self.window.graph_mode.setCurrentIndex(1)
+        graph_rows = [self.window.history.topLevelItem(row).data(0, Qt.ItemDataRole.UserRole) for row in range(3)]
+        self.assertEqual([row.lane for row in graph_rows], [0, 2, 0])
+        self.assertEqual([row.role for row in graph_rows], ["mine", "agent", "mine"])
+        self.assertTrue(any(edge.left == 0 and edge.right == 2 for edge in graph_rows[0].edges))
+        self.window.role_focus.button(1).click()
+        self.assertEqual(self.window.history_graph.focus_role, "agent")
+        self.wait_for(lambda: self.window.commit_files.topLevelItemCount() == 2, "list changed commit files")
+        self.assertEqual(self.window.commit_review.currentIndex(), 0)
+        self.repo.commit_diff.assert_not_called()
+        self.window.commit_files.setCurrentItem(self.window.commit_files.topLevelItem(1))
+        QTest.mouseClick(self.window.commit_review.details_button, Qt.MouseButton.LeftButton)
+        self.wait_for(lambda: "diff --git" in self.window.commit_diff.toPlainText(), "open selected commit file diff")
+        self.repo.commit_diff.assert_called_once_with(head, ("README.md",))
+        self.window.commit_review.back_button.click()
+        self.assertEqual(self.window.commit_review.currentIndex(), 0)
+
+        self.window.nav.button(5).click()
+        stats = self.window.statistics
+        self.wait_for(lambda: stats.report is not None, "read submission statistics")
+        self.assertEqual(stats.numbers["mine"].text(), "2")
+        self.assertEqual(stats.numbers["agent"].text(), "1")
+        self.assertEqual(stats.report.shared_files, 1)
+        self.wait_for(lambda: bool(stats.trend._bars), "paint the commit trend")
+        bar = next(rect for rect, _, role, _ in stats.trend._bars if role == "agent")
+        QTest.mouseClick(stats.trend, Qt.MouseButton.LeftButton, pos=bar.center().toPoint())
+        self.assertEqual(stats.details_model.rowCount(), 1)
+        row = next(row for row in range(stats.modules.rowCount()) if stats.modules.item(row, 0).text() == "src")
+        cell = stats.modules.item(row, 2)
+        QTest.mouseClick(stats.modules.viewport(), Qt.MouseButton.LeftButton,
+                         pos=stats.modules.visualItemRect(cell).center())
+        self.assertIn("src", stats.detail_title.text())
+        self.assertEqual(stats.details_model.rowCount(), 1)
+        stats.details.doubleClicked.emit(stats.details_model.index(0, 2))
+        self.assertEqual(self.window.tabs.currentIndex(), 1)
+        self.assertEqual(self.window._historical(), agent)
+        self.assertEqual(self.window.commit_review.currentIndex(), 0)
+
+    def test_head_is_marked_and_can_be_located_when_other_branch_is_first(self):
+        old = commit("a", "older version")
+        current = replace(commit("b", "current branch", old), refs="HEAD -> main, tag: board-v1")
+        other = commit("c", "another branch", old)
+        self.show_state("main", (other, current, old))
+        self.snapshot = replace(self.snapshot, work=WorkState(Head("main", current.oid), ()),
+                                branches=(Branch("main", current.oid),))
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo("firmware-demo")
+            self.wait_for(lambda: self.window.data is not None, "open repository")
+
+        self.window.tabs.setCurrentIndex(1)
+        self.assertEqual(self.window.head_badge.text(), "main · HEAD bbbbbbbb")
+        self.assertEqual(self.window._historical(), current)
+        self.window.history.setCurrentItem(self.window.history.topLevelItem(0))
+        row = self.window.history.topLevelItem(1)
+        self.assertIn("当前 HEAD", row.text(2))
+        self.assertTrue(row.font(2).bold())
+        QTest.mouseClick(self.window.locate_head_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(self.window._historical(), current)
+
+    def test_restore_shows_pending_no_change_blocked_and_cancelled(self):
+        target = commit("a", "selected version")
+        current = commit("b", "current version", target)
+        head = self.show_state("main", (current, target))
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo("firmware-demo")
+            self.wait_for(lambda: self.window.data is not None, "open repository")
+        self.window.tabs.setCurrentIndex(1)
+        self.window.history.setCurrentItem(self.window.history.topLevelItem(1))
+
+        release = Event()
+        self.addCleanup(release.set)
+
+        def no_change(*_):
+            release.wait(2)
+            return RestorePlan(head, target, "e" * 40, ())
+
+        self.repo.plan_restore.side_effect = no_change
+        QTest.mouseClick(self.window.restore_button, Qt.MouseButton.LeftButton)
+        self.assertTrue(self.window.restore_feedback.isVisible())
+        self.assertIn("正在检查", self.window.restore_feedback.text())
+        release.set()
+        self.wait_for(lambda: not self.window._busy, "same files")
+        self.assertIn("一致", self.window.restore_feedback.text())
+
+        self.repo.plan_restore.side_effect = GitFailure("工作区有未提交的改动。请先处理改动，再恢复旧版本。")
+        QTest.mouseClick(self.window.restore_button, Qt.MouseButton.LeftButton)
+        self.wait_for(lambda: not self.window._busy, "blocked restore")
+        self.assertIn("未提交", self.window.restore_feedback.text())
+        self.assertTrue(self.window.restore_feedback.isVisible())
+
+        self.repo.plan_restore.side_effect = None
+        self.repo.plan_restore.return_value = RestorePlan(head, target, "e" * 40, (("M", "driver.c"),))
+        with patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Rejected):
+            QTest.mouseClick(self.window.restore_button, Qt.MouseButton.LeftButton)
+            self.wait_for(lambda: not self.window._busy, "cancelled restore")
+        self.assertIn("已取消", self.window.restore_feedback.text())
+        self.repo.restore.assert_not_called()
+
+    def test_push_dialog_selects_gitee_and_shows_activity_and_result(self):
+        latest = commit("b", "PWM driver")
+        head = self.show_state("main", (latest,))
+        github = Remote("github", ("https://github.com/example/board.git",))
+        gitee = Remote("gitee", ("git@gitee.com:example/board.git",))
+        self.repo.push_context.return_value = PushContext(head, (github, gitee), "github", "refs/heads/main")
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo("firmware-demo")
+            self.wait_for(lambda: self.window.data is not None, "open repository")
+
+        release = Event()
+        self.addCleanup(release.set)
+
+        def push(_):
+            release.wait(4)
+            return GitResult(0, "*\trefs/heads/main:refs/heads/main\t[new branch]\n", "")
+
+        self.repo.push_branch.side_effect = push
+
+        def confirm(dialog):
+            self.assertEqual(dialog.remote.currentText(), "github · GitHub")
+            dialog.remote.setCurrentIndex(1)
+            self.assertIn("gitee.com", dialog.endpoints.text())
+            self.assertFalse(dialog.set_upstream.isChecked())
+            dialog.confirm_button.click()
+            return dialog.result()
+
+        with patch.object(QDialog, "exec", new=confirm):
+            QTest.mouseClick(self.window.push_button, Qt.MouseButton.LeftButton)
+            self.wait_for(lambda: self.window.push_button.text().startswith("正在推送"), "start push")
+        self.assertTrue(self.window.activity_bar.isVisible())
+        self.assertIn("gitee/main", self.window.remote_feedback.text())
+        release.set()
+        self.wait_for(lambda: self.window.remote_feedback.text().startswith("推送成功"), "push result")
+        self.repo.push_branch.assert_called_once_with(PushRequest(head, gitee, "main", False))
+        self.assertTrue(self.window.details_button.isEnabled())
+        self.assertFalse(self.window.activity_bar.isVisible())
+        self.assertEqual(self.window.recent_projects.remote_for(self.repo.root), "gitee")
+
+    def test_pull_dialog_prefers_upstream_fetch_url_and_refreshes_head(self):
+        head = self.show_state("main", (commit("a", "base"),))
+        github = Remote("github", ("git@github.com:example/board.git",), ("https://github.com/example/board.git",))
+        gitee = Remote("gitee", ("git@gitee.com:example/push.git",), ("https://gitee.com/example/fetch.git",))
+        self.repo.pull_context.return_value = PullContext(head, (github, gitee), "gitee", "refs/heads/firmware")
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo("firmware-demo")
+            self.wait_for(lambda: self.window.data is not None, "open repository")
+        self.window.recent_projects.remember_remote(self.repo.root, "github")
+
+        release = Event()
+        self.addCleanup(release.set)
+
+        def pull(_):
+            release.wait(4)
+            self.show_state("main", (commit("b", "remote update"),))
+            return GitResult(0, "Fast-forward", "")
+
+        self.repo.pull_branch.side_effect = pull
+
+        def confirm(dialog):
+            self.assertEqual(dialog.remote.currentData(), gitee)
+            self.assertEqual(dialog.branch.text(), "firmware")
+            self.assertEqual(dialog.endpoints.text(), gitee.fetch_urls[0])
+            self.assertFalse(dialog.allow_merge.isChecked())
+            dialog.confirm_button.click()
+            return dialog.result()
+
+        with patch.object(QDialog, "exec", new=confirm):
+            QTest.mouseClick(self.window.pull_button, Qt.MouseButton.LeftButton)
+            self.wait_for(lambda: self.window.pull_button.text().startswith("正在拉取"), "start pull")
+        self.assertTrue(self.window.activity_bar.isVisible())
+        release.set()
+        self.wait_for(lambda: self.window.head_badge.text().endswith("bbbbbbbb"), "refresh pulled HEAD")
+        self.repo.pull_branch.assert_called_once_with(PullRequest(head, gitee, "firmware"))
+        self.assertIn("拉取成功", self.window.remote_feedback.text())
+        self.assertTrue(self.window.details_button.isEnabled())
+
+    def test_sidebar_animates_and_shows_project_files_and_remote_endpoints(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-files-")
+        self.addCleanup(temporary.cleanup)
+        root = self.repo.root = Path(temporary.name)
+        (root / ".git").mkdir()
+        (root / "src").mkdir()
+        (root / "src" / "driver.c").write_text("int port = 7;\n", encoding="utf-8")
+        self.show_state("main", (commit("a", "base"),))
+        self.repo.remotes.return_value = (
+            Remote("origin", ("git@example.test:push",), ("https://example.test/fetch",)),
+        )
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(root)
+            self.wait_for(lambda: self.window.data is not None, "open repository")
+
+        QTest.mouseClick(self.window.nav.button(2), Qt.MouseButton.LeftButton)
+        self.assertEqual(self.window.page_title.text(), "资源管理器")
+        self.assertTrue(self.window.tabs.tabBar().isVisible())
+        tree = self.window.project_files.tree
+        model = tree.model()
+        self.wait_for(lambda: model.rowCount(tree.rootIndex()) > 0, "load project contents")
+        self.assertEqual(model.rowCount(tree.rootIndex()), 1)
+        source = model.index(0, 0, tree.rootIndex())
+        self.assertEqual(source.data(), "src")
+        tree.expand(source)
+        self.wait_for(lambda: model.rowCount(source) == 1, "expand a nested directory")
+        driver = model.index(0, 0, source)
+        self.assertEqual(driver.data(), "driver.c")
+        tree.setCurrentIndex(driver)
+        self.assertEqual(self.window.project_files.preview.toPlainText(), "int port = 7;\n")
+        def colored():
+            ranges = self.window.project_files.preview.document().firstBlock().layout().formats()
+            return len({item.format.foreground().color().name() for item in ranges}) >= 2
+        self.wait_for(colored, "color keywords and numbers in the source preview")
+
+        self.assertEqual(self.window.tabs.tabText(2), "driver.c")
+        self.assertTrue(self.window.project_files.preview.isReadOnly())
+        self.assertGreater(self.window.project_files.preview.viewportMargins().left(), 0)
+        header = root / "src" / "driver.h"
+        header.write_text("int port;\n", encoding="utf-8")
+        self.wait_for(lambda: model.rowCount(source) == 2, "show an externally created file")
+        header.unlink()
+        self.wait_for(lambda: model.rowCount(source) == 1, "remove a deleted file")
+        self.window.content_splitter.setSizes([330, 700])
+        width = self.window.content_splitter.sizes()[0]
+        QTest.keyClick(self.window, Qt.Key.Key_B, Qt.KeyboardModifier.ControlModifier)
+        self.wait_for(lambda: self.window.sidebar.isHidden(), "hide sidebar with Ctrl+B")
+        self.assertEqual(self.window.tabs.currentIndex(), 2)
+        QTest.mouseClick(self.window.nav.button(2), Qt.MouseButton.LeftButton)
+        self.assertFalse(self.window.sidebar.isHidden())
+        self.assertEqual(self.window.content_splitter.sizes()[0], width)
+        self.assertEqual(tree.currentIndex(), driver)
+
+        tab_bar = self.window.tabs.tabBar()
+        QTest.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(3).center())
+        self.assertEqual(self.window.page_title.text(), "远程仓库")
+        self.assertEqual(self.window.sidebar_pages.currentIndex(), 3)
+        self.wait_for(lambda: self.window.remote_table.topLevelItemCount() == 1, "load project remotes")
+        entry = self.window.remote_table.topLevelItem(0)
+        self.assertEqual(entry.text(1), "https://example.test/fetch")
+        self.assertEqual(entry.text(2), "git@example.test:push")
+
+        QTest.mouseClick(self.window.nav.button(4), Qt.MouseButton.LeftButton)
+        self.assertEqual(self.window.tabs.currentIndex(), 4)
+        self.app.processEvents()
+        background = self.window.tabs.currentWidget().viewport().grab().toImage()
+        self.assertLess(background.pixelColor(12, background.height() - 12).lightness(), 100)
+
+        QTest.mouseClick(self.window.nav.button(2), Qt.MouseButton.LeftButton)
+        closer = tab_bar.tabButton(2, tab_bar.ButtonPosition.RightSide)
+        self.assertIsNotNone(closer)
+        QTest.mouseClick(closer, Qt.MouseButton.LeftButton)
+        self.assertFalse(self.window.tabs.isTabVisible(2))
+        self.assertFalse(tree.currentIndex().isValid())
+        self.assertEqual(self.window.project_files.preview.toPlainText(), "")
+        QTest.mouseClick(self.window.nav.button(2), Qt.MouseButton.LeftButton)
+        self.assertEqual(self.window.tabs.tabText(2), "文件预览")
+        tree.setCurrentIndex(driver)
+        self.assertEqual(self.window.tabs.tabText(2), "driver.c")
+        self.assertEqual(self.window.project_files.preview.toPlainText(), "int port = 7;\n")
+
+    def test_open_folder_offers_init_only_for_user_selected_directory(self):
+        folder = "firmware-demo"
+        self.snapshot = Snapshot(WorkState(Head("main", None), ()), (), (), (), 200, False)
+        with (
+            patch.object(Repository, "open", side_effect=NotRepository("尚未初始化")),
+            patch.object(Repository, "initialize", return_value=self.repo) as initialize,
+            patch.object(self.window, "_confirm", return_value=True) as confirm,
+        ):
+            self.window.open_repo(folder, automatic=True)
+            self.wait_for(lambda: not self.window._busy, "handle unavailable recent project")
+            initialize.assert_not_called()
+            confirm.assert_not_called()
+            with patch.object(QFileDialog, "getExistingDirectory", return_value=folder):
+                QTest.mouseClick(self.window.open_button, Qt.MouseButton.LeftButton)
+                self.wait_for(lambda: self.window.repo is self.repo, "initialize selected directory")
+            confirm.assert_called_once()
+            initialize.assert_called_once_with(folder)
+        self.assertIn("等待第一次提交", self.window.head_badge.text())
+
+
+    def test_recent_project_opens_after_restart_and_keeps_its_remote(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-preferences-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        older, recent = root / "alpha" / "board", root / "beta" / "board"
+        settings_path = str(root / "preferences.ini")
+        saved = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
+        saved.remember(older)
+        saved.remember_remote(older, "github")
+        saved.remember(recent)
+        saved.remember_remote(recent, "gitee")
+
+        self.close_window()
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.window.show()
+        self.repo.root = recent
+        head = self.show_state("main", (commit("b", "test"),))
+        other_repo = Mock(spec=Repository)
+        other_repo.root = older
+        other_repo.snapshot.return_value = self.snapshot
+        github = Remote("github", ("https://github.com/example/board.git",))
+        gitee = Remote("gitee", ("git@gitee.com:example/board.git",))
+        self.repo.push_context.return_value = PushContext(head, (github, gitee), "github", "refs/heads/main")
+        other_repo.push_context.return_value = PushContext(head, (github, gitee), "gitee", "refs/heads/main")
+
+        repositories = {recent: self.repo, older: other_repo}
+        selected = []
+
+        def dismiss(dialog):
+            selected.append(dialog.remote.currentData().name)
+            return QDialog.DialogCode.Rejected
+
+        with patch.object(Repository, "open", side_effect=lambda path: repositories[Path(path)]), patch.object(
+            QDialog, "exec", new=dismiss,
+        ):
+            QTimer.singleShot(0, self.window.open_last_project)
+            self.wait_for(lambda: self.window.repo is self.repo, "reopen latest project")
+            self.assertEqual(self.window.project_picker.currentData(), str(recent))
+            self.assertIn(str(recent.parent), self.window.project_picker.currentText())
+            self.window.push_button.click()
+            self.wait_for(lambda: selected == ["gitee"], "select the recent project's saved remote")
+
+            index = self.window.project_picker.findData(str(older))
+            self.window.project_picker.activated.emit(index)
+            self.wait_for(lambda: self.window.repo is other_repo, "switch from recent projects")
+            self.window.push_button.click()
+            self.wait_for(lambda: selected == ["gitee", "github"], "select the other project's saved remote")
+
+        reopened = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.assertEqual([entry.path for entry in reopened.entries], [older, recent])
+        self.assertEqual(reopened.remote_for(recent), "gitee")
+        self.assertEqual(reopened.remote_for(older), "github")
+
+        self.window.nav.button(4).click()
+        self.assertTrue(self.window.auto_open.isChecked())
+        self.window.auto_open.click()
+        self.close_window()
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.assertFalse(self.window.auto_open.isChecked())
+        with patch.object(self.window, "open_repo") as open_repo:
+            self.window.open_last_project()
+            open_repo.assert_not_called()
+
+    def test_remote_name_dropdown_shows_saved_address_and_allows_new_name(self):
+        github = Remote("github", ("https://github.com/example/board.git",))
+        gitee = Remote("gitee", ("git@gitee.com:example/board.git",))
+        dialog = RemoteDialog(self.window, (github, gitee), "gitee")
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.selected_remote(), gitee)
+        self.assertIn("推送地址\ngit@gitee.com:example/board.git", dialog.addresses.text())
+        self.assertEqual(dialog.confirm_button.text(), "设为默认推送")
+
+        dialog.name.setCurrentIndex(dialog.name.findText("origin"))
+        self.assertIsNone(dialog.selected_remote())
+        self.assertFalse(dialog.confirm_button.isEnabled())
+        dialog.name.setEditText("release")
+        dialog.address.setText("https://github.com/example/release.git")
+        self.assertEqual(dialog.confirm_button.text(), "添加远程")
+        self.assertTrue(dialog.confirm_button.isEnabled())

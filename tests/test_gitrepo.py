@@ -1,0 +1,208 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from git_workbench.gitrepo import GitFailure, Repository
+
+
+class RepositoryFixture:
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="git-workbench-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "测试 repository"
+        self.root.mkdir()
+        config = Path(temp.name) / "empty-gitconfig"
+        config.touch()
+        environment = patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": str(config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "0",
+            "LC_ALL": "C",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.git("init", "-b", "main")
+        self.repo = Repository.open(self.root)
+        self.repo.save_identity("Workbench Test", "workbench@example.test")
+        self.git("config", "core.autocrlf", "false")
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args], check=True,
+            capture_output=True, encoding="utf-8", errors="replace",
+        ).stdout.strip()
+
+    def write(self, path, content):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(content + "\n", encoding="utf-8", newline="\n")
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def head(self):
+        return self.repo.state().head
+
+    def branch(self, name):
+        return next(branch for branch in self.repo.snapshot(None, 20).branches if branch.name == name)
+
+    def historical(self, oid):
+        return next(commit for commit in self.repo.snapshot(None, 20).history if commit.oid == oid)
+
+
+class RepositoryTests(RepositoryFixture, unittest.TestCase):
+    def test_first_commit_only_includes_checked_untracked_path(self):
+        chosen = "板级 [A].c"
+        self.write(chosen, "int port = 7;")
+        self.write("keep.c", "int keep;")
+        self.git("add", "keep.c")
+        initial = self.repo.snapshot(None, 20)
+        self.assertEqual(initial.work.head.branch, "main")
+        self.assertIsNone(initial.work.head.oid)
+        self.assertEqual(initial.history, ())
+        change = next(change for change in initial.work.changes if change.path == chosen)
+        self.assertIn("+int port = 7;", self.repo.file_diff(change))
+        self.repo.commit_selected((chosen,), "初次提交", initial.work.head)
+        self.assertEqual(self.git("show", f"HEAD:{chosen}"), "int port = 7;")
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "keep.c")
+        self.assertEqual(self.repo.snapshot(None, 20).history[0].subject, "初次提交")
+
+    def test_commit_uses_current_file_and_keeps_other_index_entries(self):
+        self.write("a.txt", "base a")
+        self.write("b.txt", "base b")
+        self.commit("base")
+        self.write("a.txt", "staged a")
+        self.write("b.txt", "staged b")
+        self.git("add", "-A")
+        self.write("a.txt", "current a")
+        self.write("b.txt", "current b")
+        change = next(change for change in self.repo.state().changes if change.path == "a.txt")
+        diff = self.repo.file_diff(change)
+        self.assertIn("+staged a", diff)
+        self.assertIn("+current a", diff)
+        self.repo.commit_selected(("a.txt",), "only a", self.head())
+        self.assertEqual(self.git("show", "HEAD:a.txt"), "current a")
+        self.assertEqual(self.git("show", "HEAD:b.txt"), "base b")
+        self.assertEqual(self.git("show", ":b.txt"), "staged b")
+
+    def test_commit_includes_both_paths_of_staged_rename(self):
+        self.write("old.c", "hello")
+        self.commit("base")
+        self.git("mv", "old.c", "new.c")
+        self.assertEqual(self.repo.state().changes[0].original, "old.c")
+        self.repo.commit_selected(("new.c",), "rename", self.head())
+        self.assertEqual(self.git("ls-tree", "--name-only", "HEAD"), "new.c")
+
+    def test_create_switch_fast_forward_and_safe_delete(self):
+        self.write("base.txt", "base")
+        self.commit("base")
+        self.repo.create_branch("feature/driver", True, self.head())
+        self.assertEqual(self.head().branch, "feature/driver")
+        self.write("driver.c", "new driver")
+        topic = self.commit("driver")
+        self.repo.switch_branch(self.branch("main"), self.head())
+        branch = self.branch("feature/driver")
+        with self.assertRaisesRegex(GitFailure, "尚未合并"):
+            self.repo.delete_branch(branch, self.head())
+        self.repo.merge_branch(branch, self.head())
+        self.assertEqual(self.head().oid, topic)
+        self.repo.delete_branch(branch, self.head())
+        self.assertEqual([branch.name for branch in self.repo.snapshot(None, 20).branches], ["main"])
+
+    def test_conflict_reports_git_details_and_can_abort_or_finish(self):
+        self.write("driver.c", "base")
+        self.commit("base")
+        self.repo.create_branch("feature/driver", False, self.head())
+        self.repo.switch_branch(self.branch("feature/driver"), self.head())
+        self.write("driver.c", "their code")
+        topic = self.commit("their change")
+        self.repo.switch_branch(self.branch("main"), self.head())
+        self.write("driver.c", "our code")
+        main = self.commit("our change")
+        branch = self.branch("feature/driver")
+        with self.assertRaisesRegex(GitFailure, "冲突") as failure:
+            self.repo.merge_branch(branch, self.head())
+        self.assertIn("CONFLICT", failure.exception.details)
+        state = self.repo.state()
+        self.assertEqual([change.path for change in state.changes if change.conflicted], ["driver.c"])
+        with self.assertRaisesRegex(GitFailure, "未解决"):
+            self.repo.finish_merge(state)
+        self.repo.abort_merge(state)
+        self.assertEqual(self.head().oid, main)
+        self.assertEqual(self.repo.state().changes, ())
+        with self.assertRaisesRegex(GitFailure, "冲突"):
+            self.repo.merge_branch(branch, self.head())
+        self.write("driver.c", "resolved code")
+        self.repo.mark_resolved("driver.c", self.repo.state())
+        self.repo.finish_merge(self.repo.state())
+        self.assertEqual(self.git("show", "-s", "--format=%P"), f"{main} {topic}")
+        self.assertEqual(self.git("show", "HEAD:driver.c"), "resolved code")
+        self.assertEqual(self.repo.state().operation, "")
+
+    def test_restore_previews_and_recreates_old_tree_with_new_commit(self):
+        self.write("board/config.txt", "stable")
+        self.write("legacy.txt", "present in stable release")
+        stable = self.commit("stable board")
+        (self.root / "legacy.txt").unlink()
+        self.write("board/config.txt", "experiment")
+        self.write("experiment.txt", "new file")
+        current = self.commit("experiment")
+        old = self.historical(stable)
+        expected = self.head()
+        plan = self.repo.plan_restore(old, expected)
+        self.assertEqual(dict((path, kind) for kind, path in plan.files), {
+            "board/config.txt": "M", "experiment.txt": "D", "legacy.txt": "A",
+        })
+        self.write("unsaved.txt", "do not overwrite")
+        with self.assertRaisesRegex(GitFailure, "未提交"):
+            self.repo.restore(plan)
+        self.assertEqual(self.head(), expected)
+        (self.root / "unsaved.txt").unlink()
+        self.repo.restore(plan)
+        self.assertEqual(self.git("rev-parse", "HEAD^"), current)
+        self.assertEqual(self.git("rev-parse", "HEAD^{tree}"), self.git("rev-parse", f"{stable}^{{tree}}"))
+        self.assertEqual(self.repo.state().changes, ())
+
+    def test_restore_keeps_an_ignored_file_that_would_be_overwritten(self):
+        self.write("local.ini", "old")
+        self.write("firmware/generated", "old file")
+        old = self.commit("old")
+        (self.root / "local.ini").unlink()
+        (self.root / "firmware/generated").unlink()
+        self.write(".gitignore", "local.ini\nfirmware/generated/*.cfg")
+        current = self.commit("ignore local configuration")
+        self.write("local.ini", "keep local configuration")
+        self.write("firmware/generated/voltage.cfg", "local calibration")
+        plan = self.repo.plan_restore(self.historical(old), self.head())
+        with self.assertRaisesRegex(GitFailure, "忽略") as failure:
+            self.repo.restore(plan)
+        self.assertIn("local.ini", failure.exception.details)
+        self.assertIn("firmware/generated/voltage.cfg", failure.exception.details)
+        self.assertEqual(self.git("rev-parse", "HEAD"), current)
+        self.assertEqual((self.root / "local.ini").read_text(encoding="utf-8").strip(), "keep local configuration")
+        self.assertEqual((self.root / "firmware/generated/voltage.cfg").read_text(encoding="utf-8").strip(), "local calibration")
+
+    def test_snapshot_updates_external_branch_file_and_commit(self):
+        self.write("driver.c", "base")
+        base = self.commit("base")
+        initial = self.repo.snapshot(None, 1)
+        self.git("switch", "-c", "agent/test")
+        self.write("driver.c", "agent edit")
+        pending = self.repo.snapshot(initial, 1)
+        self.assertEqual(pending.work.head.branch, "agent/test")
+        self.assertEqual(pending.work.changes[0].path, "driver.c")
+        new = self.commit("agent commit")
+        advanced = self.repo.snapshot(pending, 1)
+        self.assertEqual(advanced.work.head.oid, new)
+        self.assertEqual(advanced.work.changes, ())
+        self.assertTrue(advanced.more_history)
+        self.assertEqual([commit.oid for commit in self.repo.snapshot(advanced, 2).history], [new, base])
+
+
+if __name__ == "__main__":
+    unittest.main()
