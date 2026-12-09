@@ -46,6 +46,7 @@ class UserFlowTests(unittest.TestCase):
         self.window.show()
         self.repo = Mock(spec=Repository)
         self.repo.root = Path("firmware-demo")
+        self.repo.remotes.return_value = ()
         self.repo.snapshot.side_effect = lambda *_: self.snapshot
         self.repo.file_diff.side_effect = lambda _: self.preview
         self.repo.file_stamp.side_effect = lambda _: (self.preview,)
@@ -57,6 +58,7 @@ class UserFlowTests(unittest.TestCase):
         self.window.timer.stop()
         self.window._open_pool.waitForDone()
         self.window._pool.waitForDone()
+        self.window._remote_pool.waitForDone()
         self.window._statistics_pool.waitForDone()
         self.window._sound_pool.waitForDone()
         self.app.processEvents()
@@ -614,6 +616,48 @@ class UserFlowTests(unittest.TestCase):
             self.wait_for(lambda: not self.window._busy, "cancelled restore")
         self.assertIn("已取消", self.window.restore_feedback.text())
         self.repo.restore.assert_not_called()
+
+    def test_toolbar_switches_push_target_and_shows_the_branch_upstream(self):
+        head = self.show_state("main", (commit("a", "Driver"),))
+        github = Remote("origin", ("https://github.com/example/board.git",))
+        mirror = Remote("mirror", ("git@gitee.com:example/board.git",), github.push_urls)
+        self.repo.remotes.return_value = (github, mirror)
+        self.snapshot = replace(self.snapshot, upstream_remote="origin", upstream_ref="refs/heads/release")
+        self.repo.push_context.return_value = PushContext(head, (github, mirror), "origin", "refs/heads/release")
+
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo("firmware-demo")
+            self.wait_for(lambda: "origin · GitHub" in self.window.remote_target.text(), "current push target")
+        self.assertEqual(self.window.upstream_badge.text(), "上游 · origin/release")
+
+        menu = self.window.remote_target_menu
+        button = self.window.remote_target
+        menu.popup(button.mapToGlobal(QPoint(0, button.height())))
+        try:
+            self.assertTrue(menu.isVisible())
+            targets = {item.text(): item for item in menu.actions() if item.isCheckable()}
+            self.assertEqual(set(targets), {"origin · GitHub", "mirror · Gitee"})
+            self.assertTrue(targets["origin · GitHub"].isChecked())
+            targets["mirror · Gitee"].trigger()
+        finally:
+            menu.hide()
+        self.assertIn("mirror · Gitee", self.window.remote_target.text())
+        self.assertIn("gitee.com", self.window.remote_target.toolTip())
+        self.assertEqual(self.window.recent_projects.remote_for(self.repo.root), "mirror")
+        self.assertEqual(self.window.upstream_badge.text(), "上游 · origin/release")
+        self.repo.push_branch.assert_not_called()
+
+        def inspect(dialog):
+            self.assertEqual(dialog.remote.currentData(), mirror)
+            self.assertEqual(dialog.branch.text(), "main")
+            self.assertEqual(dialog.endpoints.text(), mirror.push_urls[0])
+            self.assertFalse(dialog.set_upstream.isChecked())
+            return QDialog.DialogCode.Rejected
+
+        with patch.object(QDialog, "exec", new=inspect):
+            self.window.push_button.click()
+            self.wait_for(lambda: self.window.notice.text() == "已取消推送", "push confirmation")
+        self.repo.push_branch.assert_not_called()
 
     def test_push_dialog_selects_gitee_and_shows_activity_and_result(self):
         latest = commit("b", "PWM driver")

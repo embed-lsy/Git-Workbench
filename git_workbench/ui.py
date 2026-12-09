@@ -20,7 +20,7 @@ from .button_sound import play_action_sound
 from .collaboration import ROLE_COLORS, ROLE_NAMES, ROLES, Collaborators, activity_report, email_set
 from .commit_dialog import CommitDialog
 from .files_page import FilesPage
-from .gitrepo import FileChange, GitFailure, GitTimeout, NotRepository, Repository, Snapshot
+from .gitrepo import FileChange, GitFailure, GitTimeout, NotRepository, PushContext, Remote, Repository, Snapshot
 from .icons import application_icon, file_icon, toolbar_icon
 from .recent_projects import RecentProjects, project_path_key
 from .remote_dialogs import PullDialog, PushDialog, RemoteDialog
@@ -87,6 +87,8 @@ class Workbench(QMainWindow):
         self._last_output = ""
         self._restore_refresh_pending = False
         self._remote_operation = ""
+        self._remotes: tuple[Remote, ...] | GitFailure | None = None
+        self._remotes_loading = False
         self._rendered_remotes = None
         self._next_task = 0
         self._tasks = {}
@@ -95,6 +97,8 @@ class Workbench(QMainWindow):
         self._pool.setMaxThreadCount(1)
         self._open_pool = QThreadPool(self)
         self._open_pool.setMaxThreadCount(1)
+        self._remote_pool = QThreadPool(self)
+        self._remote_pool.setMaxThreadCount(1)
         self._statistics_pool = QThreadPool(self)
         self._statistics_pool.setMaxThreadCount(1)
         self._sound_pool = QThreadPool(self)
@@ -159,10 +163,17 @@ class Workbench(QMainWindow):
         self.pull_button.setToolTip("将选定的远程分支拉取到当前本地分支")
         self.push_button = self._button_with_sound("推送…", self._choose_push, sound="push", icon_name="push")
         self.push_button.setToolTip("推送当前分支到选定的远程仓库")
+        self.remote_target = QPushButton("推送目标")
+        self.remote_target.setIcon(toolbar_icon("remote"))
+        self.remote_target.setMaximumWidth(235)
+        self.remote_target_menu = QMenu(self.remote_target)
+        self.remote_target_menu.setToolTipsVisible(True)
+        self.remote_target_menu.aboutToShow.connect(self._fill_remote_target_menu)
+        self.remote_target.setMenu(self.remote_target_menu)
         self.sidebar_toggle = button("", self._toggle_sidebar, icon_name="sidebar")
         self.sidebar_toggle.setAccessibleName("切换主侧栏")
         self.sidebar_toggle.setToolTip("收起主侧栏（Ctrl+B）")
-        for control in (self.refresh_button, self.pull_button, self.push_button, self.sidebar_toggle):
+        for control in (self.refresh_button, self.pull_button, self.remote_target, self.push_button, self.sidebar_toggle):
             control.setObjectName("toolbarButton")
             bar.addWidget(control)
         outer.addWidget(top)
@@ -315,6 +326,10 @@ class Workbench(QMainWindow):
         self.head_badge = label("未打开仓库", "branchBadge")
         self.head_badge.setMaximumWidth(310)
         footer.addWidget(self.head_badge)
+        self.upstream_badge = label("", "branchBadge")
+        self.upstream_badge.setMaximumWidth(255)
+        self.upstream_badge.hide()
+        footer.addWidget(self.upstream_badge)
         footer.addSpacing(10)
         self.notice_icon = icon_label(toolbar_icon("info"), 14)
         footer.addWidget(self.notice_icon)
@@ -612,21 +627,96 @@ class Workbench(QMainWindow):
         )
         return side, frame
 
-    def _show_remotes(self, remotes):
-        if isinstance(remotes, GitFailure):
-            self.remote_table.clear()
-            self.remote_names.clear()
-            self._rendered_remotes = None
-            self.remote_caption.setText(str(remotes))
-            self.remote_caption.setToolTip(remotes.details)
-            return
-        self.remote_caption.setToolTip("")
-        if not remotes:
-            message = "当前仓库还未配置远程。" if self.repo else "打开仓库后可查看远程。"
+    def _push_remotes(self) -> tuple[Remote, ...]:
+        return tuple(remote for remote in self._remotes if remote.push_urls) if isinstance(self._remotes, tuple) else ()
+
+    def _current_push_remote(self, remotes: tuple[Remote, ...]) -> Remote | None:
+        if self.repo is None:
+            return None
+        remembered = self.recent_projects.remote_for(self.repo.root)
+        if self.data is None:
+            return next((remote for remote in remotes if remote.name == remembered), None)
+        snapshot = self.data
+        context = PushContext(
+            snapshot.work.head, remotes, snapshot.upstream_remote, snapshot.upstream_ref, snapshot.preferred_remote,
+        )
+        return context.default_remote(remembered)
+
+    def _update_remote_target(self):
+        choices = self._push_remotes()
+        current = self._current_push_remote(choices)
+        title = "推送目标"
+        if current:
+            title = f"推送目标 · {current.push_title}"
+            message = f"默认推送到 {current.push_title}"
+            detail = "\n".join((title, *current.display_urls))
+        elif self.repo is None:
+            message = detail = "打开仓库后可查看远程。"
+        elif self._remotes is None:
+            title = "推送目标 · 读取中"
+            message = detail = "正在读取远程仓库…"
+        elif isinstance(self._remotes, GitFailure):
+            title = "推送目标 · 读取失败"
+            message = detail = str(self._remotes)
         else:
-            default = self.recent_projects.remote_for(self.repo.root)
-            message = f"默认推送到 {default}" if any(remote.name == default for remote in remotes) else "按分支配置选择推送目标"
+            title = "推送目标 · 选择远程" if choices else "推送目标 · 未配置"
+            message = detail = "选择当前项目的推送远程。" if choices else "当前仓库还未配置可推送的远程。"
+        metrics = self.remote_target.fontMetrics()
+        caption = current.push_title if current and metrics.horizontalAdvance(title) > 185 else title
+        caption = metrics.elidedText(caption, Qt.TextElideMode.ElideMiddle, 185)
+        self.remote_target.setText(caption.replace("&", "&&"))
+        self.remote_target.setAccessibleName(title)
+        self.remote_target.setToolTip(detail)
         self.remote_caption.setText(message)
+        self.remote_caption.setToolTip(self._remotes.details if isinstance(self._remotes, GitFailure) else "")
+
+    def _fill_remote_target_menu(self):
+        menu = self.remote_target_menu
+        menu.clear()
+        choices = self._push_remotes()
+        current = self._current_push_remote(choices)
+        for remote in choices:
+            item = menu.addAction(toolbar_icon("remote"), remote.push_title.replace("&", "&&"))
+            item.setCheckable(True)
+            item.setChecked(remote == current)
+            item.setToolTip("\n".join(remote.display_urls))
+            item.triggered.connect(lambda _checked=False, name=remote.name: self._select_push_remote(name))
+        if choices:
+            menu.addSeparator()
+        menu.addAction(toolbar_icon("remote"), "配置远程…", self._manage_remotes)
+
+    def _select_push_remote(self, name):
+        remote = next((entry for entry in self._push_remotes() if entry.name == name), None)
+        if self.repo is None or self._busy or remote is None:
+            return
+        saved = self.recent_projects.remember_remote(self.repo.root, name)
+        self._update_remote_target()
+        notice = f"当前项目的推送目标已切换为 {remote.push_title}" if saved else "当前项目的推送偏好保存失败。"
+        self._set_notice(notice, fail=not saved, success=saved)
+
+    def _refresh_remotes(self):
+        repo, epoch = self.repo, self._epoch
+        if repo is None or self._busy or self._remotes_loading:
+            return
+        self._remotes_loading = True
+
+        def loaded(remotes, error):
+            if self.repo is not repo:
+                return
+            self._remotes_loading = False
+            if epoch == self._epoch:
+                if error and not isinstance(error, GitFailure):
+                    error = GitFailure("无法读取远程仓库。", str(error))
+                self._show_remotes(error if error is not None else remotes)
+            elif self._remotes is None:
+                self._refresh_remotes()
+
+        self._submit(repo.remotes, loaded, pool=self._remote_pool)
+
+    def _show_remotes(self, remotes):
+        self._remotes = remotes
+        self._update_remote_target()
+        remotes = remotes if isinstance(remotes, tuple) else ()
         if self._rendered_remotes == remotes:
             return
         selected = self.remote_names.currentItem()
@@ -1015,7 +1105,9 @@ class Workbench(QMainWindow):
             self._update_project_picker()
             if not keep_view:
                 self.project_files.set_project(None)
-            self._show_remotes(())
+            self._remotes_loading = False
+            self._show_remotes(None)
+            self.upstream_badge.hide()
             self.identity_scope.setText(f"应用于当前仓库\n{self.repo.root}")
             self.setWindowTitle(f"{self.repo.root.name} — Git 工作台")
             self.head_badge.setText("正在读取 HEAD…")
@@ -1037,6 +1129,7 @@ class Workbench(QMainWindow):
             return
         self._statistics_key = self._statistics_cache = None
         self._refresh_statistics()
+        self._refresh_remotes()
         self.refresh()
 
     def refresh(self):
@@ -1049,7 +1142,8 @@ class Workbench(QMainWindow):
         repo, previous, limit, epoch = self.repo, self.data, self.limit, self._epoch
         active = self._active_view()
         current_path = self._work_diff_path if active == _WORKSPACE else None
-        read_remotes = active == _REMOTES
+        if self._remotes is None or active == _REMOTES:
+            self._refresh_remotes()
         self._polling = True
         if self._scan_failed:
             self.sync_label.setText("正在重试…")
@@ -1058,13 +1152,7 @@ class Workbench(QMainWindow):
             snapshot = repo.snapshot(previous, limit)
             change = next((item for item in snapshot.work.changes if item.path == current_path), None)
             stamp = (current_path, repo.file_stamp(change)) if change else None
-            remotes = None
-            if read_remotes:
-                try:
-                    remotes = repo.remotes()
-                except GitFailure as error:
-                    remotes = error
-            return snapshot, stamp, remotes
+            return snapshot, stamp
 
         def done(result, error):
             self._polling = False
@@ -1087,10 +1175,8 @@ class Workbench(QMainWindow):
                 self._refresh_after = 0.0
                 if self._scan_failed:
                     self._set_notice("已重新连接到仓库")
-                snapshot, stamp, remotes = result
+                snapshot, stamp = result
                 self._apply_scan(snapshot, stamp)
-                if remotes is not None:
-                    self._show_remotes(remotes)
             if self.limit != limit:
                 self.refresh()
 
@@ -1109,6 +1195,20 @@ class Workbench(QMainWindow):
             suffix = f" · HEAD {head.oid[:8]}" if head.branch else f" · {head.oid[:8]}"
         self.head_badge.setText(shown_branch + suffix)
         self.head_badge.setToolTip(f"{branch}\nHEAD {head.oid}" if head.oid else branch + suffix)
+        source = snapshot.upstream_ref.removeprefix("refs/heads/")
+        if snapshot.upstream_remote == "." and source:
+            upstream = f"本地 {source}"
+        elif snapshot.upstream_remote and source:
+            upstream = f"{snapshot.upstream_remote}/{source}"
+        else:
+            upstream = "未设置"
+        upstream_text = f"上游 · {upstream}"
+        self.upstream_badge.setText(self.upstream_badge.fontMetrics().elidedText(
+            upstream_text, Qt.TextElideMode.ElideMiddle, self.upstream_badge.maximumWidth(),
+        ))
+        self.upstream_badge.setToolTip(upstream_text)
+        self.upstream_badge.setVisible(bool(head.branch))
+        self._update_remote_target()
         self.sync_label.setText("自动刷新")
         if old_head != head:
             self.checked.clear()
@@ -1542,6 +1642,7 @@ class Workbench(QMainWindow):
         another_branch = bool(has_commit and branch and branch.name != work.head.branch)
         self.activity_bar.setVisible(self._busy)
         self.remote_button.setEnabled(bool(self.repo) and not self._busy)
+        self.remote_target.setEnabled(bool(self.repo) and not self._busy)
         self.push_button.setEnabled(bool(on_branch and has_commit))
         self.push_button.setText("正在推送…" if self._remote_operation == "push" else "推送…")
         self.pull_button.setEnabled(on_branch)
@@ -1741,6 +1842,7 @@ class Workbench(QMainWindow):
         existing = dialog.selected_remote()
         if existing:
             saved = self.recent_projects.remember_remote(repo.root, existing.name)
+            self._show_remotes(remotes)
             notice = f"当前项目的默认推送远程为 {existing.name}" if saved else "当前项目的推送偏好保存失败。"
             self._set_notice(notice, fail=not saved, success=saved)
             return
@@ -1748,6 +1850,7 @@ class Workbench(QMainWindow):
         name, url = dialog.name.currentText().strip(), dialog.address.text().strip()
 
         def added():
+            self._show_remotes(None)
             if not self.recent_projects.remember_remote(repo.root, name):
                 self._set_notice(f"已添加远程 {name}。默认推送偏好保存失败。", fail=True)
             if after_add:
@@ -1780,6 +1883,7 @@ class Workbench(QMainWindow):
             message = f"{outcome} · {target}"
             if not self.recent_projects.remember_remote(repo.root, request.remote.name):
                 message += " · 默认推送偏好保存失败"
+            self._update_remote_target()
             self._set_notice(message, result.output, success=True)
             self._set_remote_feedback(message, success=True)
 

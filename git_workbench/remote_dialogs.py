@@ -6,10 +6,10 @@ from .icons import toolbar_icon
 from .widgets import dialog_buttons, label, section_title
 
 
-def _remote_picker(remotes, *preferences):
+def _remote_picker(remotes, *preferences, for_push=False):
     picker = QComboBox()
     for entry in remotes:
-        picker.addItem(toolbar_icon("remote"), entry.title, entry)
+        picker.addItem(toolbar_icon("remote"), entry.push_title if for_push else entry.title, entry)
     by_name = {entry.name: index for index, entry in enumerate(remotes)}
     for name in preferences:
         if name in by_name:
@@ -95,9 +95,8 @@ class PushDialog(QDialog):
         layout.addWidget(section_title("推送当前分支", "push"))
         form = QFormLayout()
         form.addRow("本地分支", label(f"{context.head.branch} · {context.head.oid[:8]}"))
-        self.remote = _remote_picker(
-            context.remotes, remembered_remote, context.preferred_remote, context.upstream_remote, "origin"
-        )
+        default = context.default_remote(remembered_remote)
+        self.remote = _remote_picker(context.remotes, default.name if default else "", for_push=True)
         form.addRow("推送到", self.remote)
         self.branch = QLineEdit()
         form.addRow("目标分支", self.branch)

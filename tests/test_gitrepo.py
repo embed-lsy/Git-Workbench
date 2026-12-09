@@ -126,6 +126,24 @@ class RepositoryFixture:
 
 
 class RepositoryTests(RepositoryFixture, unittest.TestCase):
+    def test_snapshot_updates_push_and_upstream_configuration_with_the_same_history(self):
+        self.write("driver.c", "int driver;")
+        revision = self.commit("Initial driver")
+        self.git("remote", "add", "github", "https://github.com/example/board.git")
+        self.git("remote", "add", "gitee", "https://gitee.com/example/board.git")
+        self.git("update-ref", "refs/remotes/github/main", revision)
+        self.git("branch", "--set-upstream-to=github/main")
+        self.git("config", "branch.main.pushRemote", "gitee")
+        first = self.repo.snapshot(None, 20)
+        self.assertEqual((first.upstream_remote, first.upstream_ref), ("github", "refs/heads/main"))
+        self.assertEqual(first.preferred_remote, "gitee")
+
+        self.git("config", "branch.main.pushRemote", "github")
+        refreshed = self.repo.snapshot(first, 20)
+        self.assertIs(refreshed.history, first.history)
+        self.assertEqual(refreshed.preferred_remote, "github")
+        self.assertEqual((refreshed.upstream_remote, refreshed.upstream_ref), ("github", "refs/heads/main"))
+
     def test_first_commit_only_includes_checked_untracked_path(self):
         chosen = "板级 [A].c"
         self.write(chosen, "int port = 7;")

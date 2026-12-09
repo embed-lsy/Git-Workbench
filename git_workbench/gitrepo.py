@@ -45,6 +45,7 @@ _REPO_ENV = (
 )
 _DIFF_OPTIONS = ("--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short")
 _PATH_INPUT = ("--pathspec-from-file=-", "--pathspec-file-nul")
+_BRANCH_REMOTE_FORMAT = "%(upstream:remotename)%00%(upstream:remoteref)%00%(push:remotename)"
 _OPERATION_MARKERS = (
     ("rebase-apply", "变基或应用补丁"), ("rebase-merge", "变基"),
     ("CHERRY_PICK_HEAD", "拣选提交"), ("REVERT_HEAD", "撤销提交"),
@@ -205,7 +206,14 @@ class Remote:
 
     @property
     def title(self) -> str:
-        providers = dict.fromkeys(_remote_provider(url) for url in (*self.push_urls, *self.fetch_urls))
+        return self._title((*self.push_urls, *self.fetch_urls))
+
+    @property
+    def push_title(self) -> str:
+        return self._title(self.push_urls)
+
+    def _title(self, urls: tuple[str, ...]) -> str:
+        providers = dict.fromkeys(_remote_provider(url) for url in urls)
         known = " / ".join(provider for provider in providers if provider)
         return f"{self.name} · {known}" if known else self.name
 
@@ -217,6 +225,13 @@ class PushContext:
     upstream_remote: str = ""
     upstream_ref: str = ""
     preferred_remote: str = ""
+
+    def default_remote(self, remembered_remote: str = "") -> Remote | None:
+        choices = {remote.name: remote for remote in self.remotes}
+        for name in (remembered_remote, self.preferred_remote, self.upstream_remote, "origin"):
+            if name in choices:
+                return choices[name]
+        return self.remotes[0] if self.remotes else None
 
 
 @dataclass(frozen=True)
@@ -350,6 +365,9 @@ class Snapshot:
     history: tuple[Commit, ...]
     limit: int
     more_history: bool
+    upstream_remote: str = ""
+    upstream_ref: str = ""
+    preferred_remote: str = ""
 
 
 @dataclass(frozen=True)
@@ -439,15 +457,19 @@ class Repository:
     def snapshot(self, previous: Snapshot | None, limit: int) -> Snapshot:
         work = self.state()
         data = self._git(
-            "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads", "refs/tags",
+            "for-each-ref", f"--format=%(refname)%00%(objectname)%00{_BRANCH_REMOTE_FORMAT}", "refs/heads", "refs/tags",
             purpose="无法读取分支和标签。",
         ).stdout
-        refs = tuple(tuple(line.split("\0", 1)) for line in data.splitlines() if line)
+        rows = [line.split("\0") for line in data.splitlines() if line]
+        refs = tuple((ref, oid) for ref, oid, *_ in rows)
+        current_ref = f"refs/heads/{work.head.branch}" if work.head.branch else None
+        upstream, upstream_ref, preferred = next((row[2:] for row in rows if row[0] == current_ref), ("", "", ""))
+        routing = dict(upstream_remote=upstream, upstream_ref=upstream_ref, preferred_remote=preferred)
         if previous and (work.head, refs, limit) == (previous.work.head, previous.refs, previous.limit):
-            return replace(previous, work=work)
+            return replace(previous, work=work, **routing)
         branches = tuple(Branch(ref[11:], oid) for ref, oid in refs if ref.startswith("refs/heads/"))
         history = self._history(work.head.oid, limit + 1) if work.head.oid or refs else ()
-        return Snapshot(work, branches, refs, history[:limit], limit, len(history) > limit)
+        return Snapshot(work, branches, refs, history[:limit], limit, len(history) > limit, **routing)
 
     def _history(self, head: str | None, limit: int) -> tuple[Commit, ...]:
         return self._read_commits(
@@ -575,7 +597,7 @@ class Repository:
         if not remotes:
             return PushContext(head, ())
         values = self._git(
-            "for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(push:remotename)",
+            "for-each-ref", f"--format={_BRANCH_REMOTE_FORMAT}",
             f"refs/heads/{head.branch}", purpose="无法读取分支的上游配置。",
         ).stdout.rstrip("\r\n")
         if not values:
