@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -51,10 +53,72 @@ _OPERATION_MARKERS = (
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _RESERVED_FOLDER = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?", re.I)
 _PREVIEW_LIMIT = 180_000
+_WINDOWS_GIT_PLATFORMS = ("ucrt64", "mingw64", "clangarm64", "mingw32")
 
 
 def _decode(data: bytes | None) -> str:
     return (data or b"").decode("utf-8", errors="replace")
+
+
+def _windows_git_location(executable: Path) -> tuple[Path, Path | None]:
+    kind = executable.parent.name.casefold()
+    if kind not in ("cmd", "bin"):
+        return executable, None
+    installation = executable.parent.parent
+    if kind == "bin" and installation.name.casefold() in _WINDOWS_GIT_PLATFORMS:
+        return executable, installation.parent
+    # Git for Windows entry points in cmd/ and bin/ launch a second process.
+    programs = (installation / platform / "bin" / "git.exe" for platform in _WINDOWS_GIT_PLATFORMS)
+    native = next((program for program in programs if program.is_file()), None)
+    return (native, installation) if native else (executable, None)
+
+
+def _packaged_windows_git(package_dir: Path) -> tuple[Path, Path | None] | None:
+    preference = package_dir.parent / "git-runtime-path.txt"
+    try:
+        configured = Path(preference.read_text(encoding="utf-8-sig").strip())
+    except (OSError, ValueError):
+        pass
+    else:
+        if configured.is_absolute() and configured.name.casefold() == "git.exe" and configured.is_file():
+            return _windows_git_location(configured)
+
+    entry = package_dir / "git-runtime" / "cmd" / "git.exe"
+    if entry.is_file():
+        bundled = _windows_git_location(entry)
+        if bundled[1] is not None:
+            return bundled
+    return None
+
+
+def _git_executable(env: dict[str, str]) -> str:
+    if sys.platform != "win32":
+        return "git"
+    found = shutil.which("git", path=env.get("PATH"))
+    installed = _windows_git_location(Path(found).absolute()) if found else None
+    package_dir = getattr(sys, "_MEIPASS", None)
+    preferred = _packaged_windows_git(Path(package_dir)) if package_dir else None
+    choice = preferred or installed
+    if choice is None:
+        raise FileNotFoundError("git.exe")
+    executable, installation = choice
+    if installation is None:
+        return str(executable)
+
+    # Supply the same installation's shell, SSH and credential helpers to Git's children.
+    search = [str(executable.parent), str(installation / "usr" / "bin")]
+    if preferred is not None and installed is not None and installed[1] is not None:
+        installed_program, installed_root = installed
+        search.extend((str(installed_program.parent), str(installed_root / "usr" / "bin")))
+        if "GIT_CONFIG_SYSTEM" not in env:
+            configs = (installed_root / "etc" / "gitconfig", installed_program.parent.parent / "etc" / "gitconfig")
+            system_config = next((path for path in configs if path.is_file()), None)
+            if system_config is not None:
+                env["GIT_CONFIG_SYSTEM"] = str(system_config)
+    if inherited := env.get("PATH"):
+        search.append(inherited)
+    env["PATH"] = os.pathsep.join(search)
+    return str(executable)
 
 
 def _run(
@@ -78,8 +142,9 @@ def _run(
     stdin = {"input": input_data} if input_data is not None else {"stdin": subprocess.DEVNULL}
     limit = timeout if timeout is not None else (120 if write else 30)
     try:
+        executable = _git_executable(env)
         completed = subprocess.run(
-            ["git", "--no-pager", "--literal-pathspecs", "-c", "i18n.logOutputEncoding=UTF-8",
+            [executable, "--no-pager", "--literal-pathspecs", "-c", "i18n.logOutputEncoding=UTF-8",
              "-c", "color.ui=false", "-C", str(root), *args],
             **stdin, capture_output=True, env=env, timeout=limit,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -89,7 +154,7 @@ def _run(
     except subprocess.TimeoutExpired as error:
         step = f"git {args[0]}"
         output = GitResult(-1, _decode(error.stdout), _decode(error.stderr)).output
-        details = f"{purpose}\n{step} 等待 {limit:g} 秒后超时。"
+        details = f"{purpose}\n{step} 等待 {limit:g} 秒后超时。\nGit 程序 {executable}"
         if output:
             details += f"\n\n{output}"
         message = ("Git 操作超时。请查看工作区的实际状态后再试。" if write

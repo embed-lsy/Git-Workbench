@@ -23,7 +23,6 @@ class CommitDialog(QDialog):
 
         choices = QHBoxLayout()
         self.mine = QRadioButton("我 · 当前 Git 作者")
-        self.mine.setChecked(True)
         self.agent = QRadioButton("Agent")
         choices.addWidget(self.mine)
         choices.addWidget(self.agent)
@@ -52,6 +51,7 @@ class CommitDialog(QDialog):
                             if buttons.buttonRole(item) == QDialogButtonBox.ButtonRole.AcceptRole)
         layout.addWidget(buttons)
 
+        self.mine.toggled.connect(self._update)
         self.agent.toggled.connect(self._update)
         self.agent_name.textChanged.connect(self._update)
         self.agent_emails.currentItemChanged.connect(self._update)
@@ -77,6 +77,14 @@ class CommitDialog(QDialog):
         selected = self.agent_emails.currentItem()
         return CommitAuthor(self.agent_name.text().strip(), selected.text() if selected else "")
 
+    def can_submit(self) -> bool:
+        author = self.author()
+        return self.mine.isChecked() or (author is not None and author.is_valid())
+
+    def accept(self):
+        if self.can_submit():
+            super().accept()
+
     def commit_message(self) -> str:
         marker = self._collaborators.marker
         if self.agent.isChecked() and marker and marker.casefold() not in self._message.casefold():
@@ -86,9 +94,11 @@ class CommitDialog(QDialog):
     def _update(self):
         author = self.author()
         self.agent_fields.setVisible(author is not None)
-        self.confirm.setEnabled(author is None or author.is_valid())
+        self.confirm.setEnabled(self.can_submit())
         marker = self._collaborators.marker
-        if author is None:
+        if author is None and not self.mine.isChecked():
+            detail = "请选择这次提交的作者。"
+        elif author is None:
             detail = "提交说明包含 Agent 标记，提交图会按此标记归类。" if (
                 marker and marker.casefold() in self._message.casefold()
             ) else ""

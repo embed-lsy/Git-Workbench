@@ -99,6 +99,7 @@ class Workbench(QMainWindow):
         self._statistics_pool.setMaxThreadCount(1)
         self._sound_pool = QThreadPool(self)
         self._sound_pool.setMaxThreadCount(1)
+        self._sound_generation = 0
 
         self.setWindowTitle("Git 工作台")
         self.setWindowIcon(application_icon())
@@ -154,9 +155,9 @@ class Workbench(QMainWindow):
         bar.addStretch(1)
 
         self.refresh_button = button("刷新", self._refresh_now, icon_name="refresh")
-        self.pull_button = self._button_with_sound("拉取…", self._choose_pull, icon_name="pull")
+        self.pull_button = self._button_with_sound("拉取…", self._choose_pull, sound="pull", icon_name="pull")
         self.pull_button.setToolTip("将选定的远程分支拉取到当前本地分支")
-        self.push_button = self._button_with_sound("推送…", self._choose_push, icon_name="push")
+        self.push_button = self._button_with_sound("推送…", self._choose_push, sound="push", icon_name="push")
         self.push_button.setToolTip("推送当前分支到选定的远程仓库")
         self.sidebar_toggle = button("", self._toggle_sidebar, icon_name="sidebar")
         self.sidebar_toggle.setAccessibleName("切换主侧栏")
@@ -442,8 +443,8 @@ class Workbench(QMainWindow):
         self.message.setAccessibleName("提交说明")
         self.message.textChanged.connect(self._enable)
         commit.addWidget(self.message)
-        self.commit_button = self._button_with_sound("提交", self._commit, primary=True, icon_name="check")
-        self.commit_button.setToolTip("选择作者后提交勾选的文件")
+        self.commit_button = self._button_with_sound("提交…", self._commit, sound="commit", primary=True, icon_name="check")
+        self.commit_button.setToolTip("先选择作者，再确认提交勾选的文件")
         commit.addWidget(self.commit_button)
         layout.addLayout(commit)
 
@@ -715,7 +716,13 @@ class Workbench(QMainWindow):
         self.sound_level.setMinimumWidth(44)
         self.sound_level.setAlignment(Qt.AlignmentFlag.AlignCenter)
         volume_row.addWidget(self.sound_level)
-        self.sound_preview = button("试听", self._play_action_sound, icon_name="sound")
+        self.sound_preview = QPushButton("试听音效")
+        self.sound_preview.setIcon(toolbar_icon("sound"))
+        previews = QMenu(self.sound_preview)
+        for action, caption in (("commit", "提交"), ("push", "推送"), ("pull", "拉取")):
+            item = previews.addAction(caption)
+            item.triggered.connect(lambda _checked=False, sound=action: self._play_action_sound(sound))
+        self.sound_preview.setMenu(previews)
         volume_row.addWidget(self.sound_preview)
         content.addLayout(volume_row)
         self.sound_status = label("", "quiet")
@@ -740,6 +747,7 @@ class Workbench(QMainWindow):
                 self._set_notice("无法保存启动设置。", fail=True)
 
     def _update_sound_settings(self, _value=None, *, save=True):
+        self._sound_generation += 1
         enabled, volume = self.sound_enabled.isChecked(), self.sound_volume.value()
         self.sound_volume.setEnabled(enabled)
         self.sound_preview.setEnabled(enabled and volume > 0)
@@ -752,24 +760,31 @@ class Workbench(QMainWindow):
             if self.settings.status() != QSettings.Status.NoError:
                 self._set_notice("无法保存音效设置。", fail=True)
 
-    def _button_with_sound(self, text, action, **options):
+    def _button_with_sound(self, text, action, *, sound, **options):
         def clicked():
-            self._play_action_sound()
+            self._play_action_sound(sound)
             action()
 
         return button(text, clicked, **options)
 
-    def _play_action_sound(self):
+    def _play_action_sound(self, action):
         volume = self.sound_volume.value()
-        if not self.sound_enabled.isChecked() or not volume or self._sound_pool.activeThreadCount():
+        if not self.sound_enabled.isChecked() or not volume:
             return
+        generation = self._sound_generation
+
+        def play():
+            if generation == self._sound_generation:
+                play_action_sound(action, volume)
 
         def finished(_result, error):
+            if generation != self._sound_generation:
+                return
             self.sound_status.setText("无法播放音效，请检查 Windows 音频输出。" if error else "")
             self.sound_status.setToolTip(str(error) if error else "")
             self.sound_status.setVisible(error is not None and self.sound_enabled.isChecked())
 
-        self._submit(lambda: play_action_sound(volume), finished, pool=self._sound_pool)
+        self._submit(play, finished, pool=self._sound_pool)
 
     def _submit(self, work, complete, priority=0, *, pool=None):
         self._next_task += 1
@@ -1546,7 +1561,7 @@ class Workbench(QMainWindow):
         self.select_all.setText("取消勾选" if self.checked and len(self.checked) == len(work.changes) else "全部勾选")
         self.message.setEnabled(on_branch)
         self.commit_button.setEnabled(on_branch and bool(self.checked) and bool(self.message.toPlainText().strip()))
-        self.commit_button.setText(f"提交 {len(self.checked)} 项" if self.checked else "提交")
+        self.commit_button.setText(f"提交 {len(self.checked)} 项…" if self.checked else "提交…")
         self.create_button.setEnabled(has_commit)
         self.switch_button.setEnabled(another_branch)
         self.merge_button.setEnabled(bool(another_branch and on_branch))
@@ -1582,7 +1597,7 @@ class Workbench(QMainWindow):
             dialog.set_collaborators(self.collaborators)
 
         dialog.configure.clicked.connect(configure)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.can_submit():
             return
         author, message = dialog.author(), dialog.commit_message()
         self._write(lambda: repo.commit_selected(paths, message, head, author=author), "已创建提交",

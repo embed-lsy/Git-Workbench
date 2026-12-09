@@ -1,4 +1,7 @@
-param([string]$Python = 'python')
+param(
+    [string]$Python = 'python',
+    [string]$GitRuntime
+)
 
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath($PSScriptRoot)
@@ -6,6 +9,20 @@ $buildParent = Join-Path $root 'build'
 $work = Join-Path $buildParent 'desktop'
 $dist = Join-Path $root 'dist'
 $bundle = Join-Path $dist 'GitWorkbench'
+$gitArgs = @()
+if ($GitRuntime) {
+    $runtime = Get-Item -LiteralPath $GitRuntime -Force
+    $nativeGit = @('ucrt64', 'mingw64', 'clangarm64', 'mingw32') | Where-Object {
+        Test-Path -LiteralPath (Join-Path $runtime.FullName "$_/bin/git.exe") -PathType Leaf
+    }
+    if (-not $runtime.PSIsContainer -or -not $nativeGit -or
+        -not (Test-Path -LiteralPath (Join-Path $runtime.FullName 'cmd/git.exe') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $runtime.FullName 'LICENSE.txt') -PathType Leaf) -or
+        $runtime.FullName -eq $bundle -or $runtime.FullName.StartsWith("$bundle\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Choose a complete Git for Windows distribution outside the output bundle.'
+    }
+    $gitArgs = @('--add-data', "$($runtime.FullName):git-runtime")
+}
 
 foreach ($directory in @($buildParent, $work, $dist, $bundle)) {
     if (Test-Path -LiteralPath $directory) {
@@ -31,7 +48,7 @@ Push-Location -LiteralPath $root
 try {
     & $Python -B -m git_workbench.icons $iconFile
     if ($LASTEXITCODE -ne 0) { throw 'Could not render the desktop icon.' }
-    & $Python -B -m PyInstaller --noconfirm --onedir --windowed --noupx --collect-submodules pygments.lexers --name GitWorkbench --icon $iconFile --workpath $work --specpath $work --distpath $dist --paths $root 'git_workbench/__main__.py'
+    & $Python -B -m PyInstaller --noconfirm --onedir --windowed --noupx --collect-submodules pygments.lexers --name GitWorkbench --icon $iconFile --workpath $work --specpath $work --distpath $dist --paths $root @gitArgs 'git_workbench/__main__.py'
     if ($LASTEXITCODE -ne 0) { throw 'Desktop packaging failed.' }
     Get-Item -LiteralPath (Join-Path $bundle 'GitWorkbench.exe')
 } finally {

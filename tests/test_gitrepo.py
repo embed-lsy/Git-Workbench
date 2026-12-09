@@ -5,7 +5,77 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from git_workbench.gitrepo import CommitAuthor, GitFailure, Repository
+from git_workbench.gitrepo import CommitAuthor, GitFailure, Repository, _git_executable, _run
+
+
+class GitLaunchTests(unittest.TestCase):
+    def test_bundled_git_uses_the_installed_system_config_and_keeps_explicit_overrides(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            installed = root / "Git for Windows"
+            system_git = installed / "mingw64" / "bin" / "git.exe"
+            system_config = installed / "etc" / "gitconfig"
+            bundled = root / "_internal" / "git-runtime"
+            entry = bundled / "cmd" / "git.exe"
+            program = bundled / "ucrt64" / "bin" / "git.exe"
+            for file in (system_git, system_config, entry, program):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            env = {"PATH": str(installed / "cmd")}
+            with (
+                patch("sys.platform", "win32"),
+                patch("sys._MEIPASS", str(bundled.parent), create=True),
+                patch("shutil.which", return_value=str(installed / "cmd" / "git.exe")),
+            ):
+                self.assertEqual(_git_executable(env), str(program))
+                self.assertEqual(env["GIT_CONFIG_SYSTEM"], str(system_config))
+                self.assertEqual(env["PATH"].split(os.pathsep)[:4], [
+                    str(program.parent), str(bundled / "usr" / "bin"),
+                    str(system_git.parent), str(installed / "usr" / "bin"),
+                ])
+                env["GIT_CONFIG_SYSTEM"] = "custom-config"
+                self.assertEqual(_git_executable(env), str(program))
+                self.assertEqual(env["GIT_CONFIG_SYSTEM"], "custom-config")
+
+                chosen = root / "Separate Git" / "ucrt64" / "bin" / "git.exe"
+                chosen.parent.mkdir(parents=True)
+                chosen.touch()
+                preference = bundled.parent.parent / "git-runtime-path.txt"
+                preference.write_text(str(chosen), encoding="utf-8")
+                self.assertEqual(_git_executable({"PATH": env["PATH"]}), str(chosen))
+                preference.write_text(str(chosen.with_name("missing") / "git.exe"), encoding="utf-8")
+                self.assertEqual(_git_executable({"PATH": env["PATH"]}), str(program))
+
+    def test_windows_git_forwards_commands_directly_and_keeps_its_helpers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            installation = Path(folder) / "Git for Windows"
+            executable = installation / "mingw64" / "bin" / "git.exe"
+            executable.parent.mkdir(parents=True)
+            executable.touch()
+            helper_dir = installation / "usr" / "bin"
+            helper_dir.mkdir(parents=True)
+            inherited = os.environ.get("PATH", "")
+
+            for entry in (installation / "cmd" / "git.exe", installation / "bin" / "git.exe", executable):
+                with self.subTest(entry=entry), patch("sys.platform", "win32"), patch("shutil.which", return_value=str(entry)):
+                    with patch("git_workbench.gitrepo.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as launch:
+                        _run(installation, "rev-parse", "--show-toplevel")
+                    self.assertEqual(launch.call_args.args[0][0], str(executable))
+                    child_path = launch.call_args.kwargs["env"]["PATH"].split(os.pathsep)
+                    self.assertEqual(child_path[:2], [str(executable.parent), str(helper_dir)])
+                    for folder_on_path in filter(None, inherited.split(os.pathsep)):
+                        self.assertIn(folder_on_path, child_path)
+            self.assertEqual(os.environ.get("PATH", ""), inherited)
+
+    def test_standalone_windows_git_keeps_its_entry_and_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            executable = Path(folder) / "bin" / "git.exe"
+            inherited = os.environ.get("PATH")
+            with patch("sys.platform", "win32"), patch("shutil.which", return_value=str(executable)):
+                with patch("git_workbench.gitrepo.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"", b"")) as launch:
+                    _run(executable.parent, "rev-parse", "--show-toplevel")
+            self.assertEqual(launch.call_args.args[0][0], str(executable))
+            self.assertEqual(launch.call_args.kwargs["env"].get("PATH"), inherited)
 
 
 class RepositoryFixture:

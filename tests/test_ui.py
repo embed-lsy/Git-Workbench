@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 from subprocess import TimeoutExpired
 from threading import Event
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from PySide6.QtCore import QPoint, QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
@@ -324,7 +324,13 @@ class UserFlowTests(unittest.TestCase):
         self.window.files.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
         self.window.message.setPlainText(committed.subject)
         self.assertTrue(self.window.commit_button.isEnabled())
-        with patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Accepted):
+
+        def choose_current_author(dialog):
+            dialog.mine.setChecked(True)
+            dialog.accept()
+            return dialog.result()
+
+        with patch.object(QDialog, "exec", new=choose_current_author):
             QTest.mouseClick(self.window.commit_button, Qt.MouseButton.LeftButton)
         self.wait_for(lambda: self.window.data.history[0] == committed, "commit button refresh")
         self.repo.commit_selected.assert_called_once_with((path,), committed.subject, initial, author=None)
@@ -387,14 +393,22 @@ class UserFlowTests(unittest.TestCase):
         self.window.files.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
         self.window.message.setPlainText("Review driver module")
 
-        with patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Rejected):
+        def try_submit_without_an_author(dialog):
+            self.assertFalse(dialog.mine.isChecked())
+            self.assertFalse(dialog.agent.isChecked())
+            self.assertFalse(dialog.confirm.isEnabled())
+            dialog.accept()
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(QDialog, "exec", new=try_submit_without_an_author):
             self.window.commit_button.click()
         self.repo.commit_selected.assert_not_called()
         self.assertEqual(self.window.checked, {path})
         self.assertEqual(self.window.message.toPlainText(), "Review driver module")
 
         def choose_agent(dialog):
-            self.assertTrue(dialog.mine.isChecked())
+            self.assertFalse(dialog.mine.isChecked())
             self.assertIsNone(dialog.author())
             dialog.agent.setChecked(True)
             dialog.agent_emails.setCurrentRow(-1)
@@ -437,19 +451,39 @@ class UserFlowTests(unittest.TestCase):
         self.window.files.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
         self.window.message.setPlainText("driver change")
         self.window.sound_volume.setValue(57)
+        operations = ((self.window.commit_button, "commit"), (self.window.push_button, "push"),
+                      (self.window.pull_button, "pull"))
         with patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Rejected):
-            for button in (self.window.commit_button, self.window.push_button, self.window.pull_button):
+            for button, action in operations:
                 self.assertTrue(button.isEnabled())
                 self.play_sound.reset_mock()
                 button.click()
                 self.window._sound_pool.waitForDone()
                 self.wait_for(lambda: not self.window._busy, "finish button action")
-                self.play_sound.assert_called_once_with(57)
+                self.play_sound.assert_called_once_with(action, 57)
 
         self.play_sound.reset_mock()
-        self.window.sound_preview.click()
+        started, release = Event(), Event()
+
+        def hold_first_clip(action, _volume):
+            if action == "commit":
+                started.set()
+                if not release.wait(8):
+                    raise AssertionError("The test did not release audio playback")
+
+        self.play_sound.side_effect = hold_first_clip
+        previews = self.window.sound_preview.menu().actions()
+        try:
+            previews[0].trigger()
+            self.wait_for(started.is_set, "start the first preview")
+            previews[1].trigger()
+            previews[2].trigger()
+            self.play_sound.assert_called_once_with("commit", 57)
+        finally:
+            release.set()
         self.window._sound_pool.waitForDone()
-        self.play_sound.assert_called_once_with(57)
+        self.assertEqual(self.play_sound.call_args_list, [call("commit", 57), call("push", 57), call("pull", 57)])
+        self.play_sound.side_effect = None
 
         self.play_sound.reset_mock()
         self.window.sound_enabled.setChecked(False)
