@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import QDir, QEvent, QSettings, QSignalBlocker, QSize, QThreadPool, QTimer, Qt, Slot
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
@@ -19,7 +20,7 @@ from .button_sound import play_action_sound
 from .collaboration import ROLE_COLORS, ROLE_NAMES, ROLES, Collaborators, activity_report, email_set
 from .commit_dialog import CommitDialog
 from .files_page import FilesPage
-from .gitrepo import FileChange, GitFailure, NotRepository, Repository, Snapshot
+from .gitrepo import FileChange, GitFailure, GitTimeout, NotRepository, Repository, Snapshot
 from .icons import application_icon, file_icon, toolbar_icon
 from .recent_projects import RecentProjects, project_path_key
 from .remote_dialogs import PullDialog, PushDialog, RemoteDialog
@@ -31,6 +32,7 @@ from .widgets import (
 
 
 _HISTORY_PAGE = 200
+_READ_RETRY_DELAY = 15
 _ACTION_NAMES = {"A": "新增", "D": "删除", "M": "修改", "T": "类型变更", "R": "重命名", "C": "复制"}
 _WORKSPACE, _HISTORY, _FILES, _REMOTES, _SETTINGS, _STATISTICS = range(6)
 _OPEN_LAST_SETTING = "app/openLastProject"
@@ -66,11 +68,13 @@ class Workbench(QMainWindow):
         self.settings = settings
         self.recent_projects = RecentProjects(settings)
         self.repo: Repository | None = None
+        self._unverified_folder: Path | None = None
         self.data: Snapshot | None = None
         self.limit = _HISTORY_PAGE
         self.checked: set[str] = set()
         self._epoch = 0
         self._busy = self._polling = self._previewing = self._scan_failed = False
+        self._refresh_after = 0.0
         self._file_stamp = None
         self._loaded_preview = None
         self._work_diff_path = None
@@ -89,6 +93,8 @@ class Workbench(QMainWindow):
         self._sidebar_width = 290
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
+        self._open_pool = QThreadPool(self)
+        self._open_pool.setMaxThreadCount(1)
         self._statistics_pool = QThreadPool(self)
         self._statistics_pool.setMaxThreadCount(1)
         self._sound_pool = QThreadPool(self)
@@ -407,7 +413,7 @@ class Workbench(QMainWindow):
         self.page_title.setText(self.nav.button(index).accessibleName())
         self.sidebar_pages.setCurrentIndex(index)
         if index == _FILES:
-            self.project_files.set_project(self.repo.root if self.repo else None)
+            self.project_files.set_project(self.repo.root if self.repo else self._unverified_folder)
         elif index == _REMOTES:
             self.refresh()
         elif index == _STATISTICS:
@@ -810,7 +816,7 @@ class Workbench(QMainWindow):
         layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
         dialog.exec()
 
-    def _action(self, heading, work, finished, *, failed=None):
+    def _action(self, heading, work, finished, *, failed=None, pool=None):
         if self._busy:
             return
         self._epoch += 1
@@ -831,7 +837,7 @@ class Workbench(QMainWindow):
             self._enable()
             self.refresh()
 
-        self._submit(work, done, priority=1)
+        self._submit(work, done, priority=1, pool=pool)
 
     def _write(self, work, done_text, *, after=None):
         def done(result):
@@ -888,7 +894,8 @@ class Workbench(QMainWindow):
         picker = self.project_picker
         entries = self.recent_projects.entries
         counts = Counter(entry.path.name.casefold() for entry in entries)
-        current = project_path_key(self.repo.root) if self.repo else None
+        folder = self.repo.root if self.repo else self._unverified_folder
+        current = project_path_key(folder) if folder is not None else None
         current_index = -1
         picker.blockSignals(True)
         picker.clear()
@@ -902,7 +909,7 @@ class Workbench(QMainWindow):
             if project_path_key(entry.path) == current:
                 current_index = index
         picker.setCurrentIndex(current_index)
-        picker.setToolTip(f"最近项目\n{self.repo.root}" if self.repo else "最近打开的 Git 仓库")
+        picker.setToolTip(f"最近项目\n{folder}" if folder is not None else "最近打开的 Git 仓库")
         picker.blockSignals(False)
 
     def _select_project(self, index):
@@ -916,11 +923,35 @@ class Workbench(QMainWindow):
             self.open_repo(entries[0].path, automatic=True)
 
     def open_repo(self, folder: str | Path, *, automatic=False, offer_init=False):
+        if self._busy:
+            return
+        key = project_path_key(folder)
+        remembered = next((entry.path for entry in self.recent_projects.entries
+                           if project_path_key(entry.path) == key), None)
+        browsing = self.repo is None and remembered is not None
+        if self.repo is None:
+            self._refresh_after = 0.0
+        if browsing:
+            self._unverified_folder = remembered
+            self.setWindowTitle(f"{remembered.name} — Git 工作台")
+            self.head_badge.setText("正在验证 Git 仓库…")
+            self.sync_label.setText("正在验证 Git…")
+            self.work_review.summary.setText("正在验证 Git 仓库…")
+            self._update_project_picker()
+            if self._active_view() == _FILES:
+                self.project_files.set_project(remembered)
+
         def failed(error):
             self._update_project_picker()
+            if browsing:
+                self.head_badge.setText("Git 验证待刷新")
+                self.sync_label.setText("等待重试")
+                self.work_review.summary.setText("Git 仓库待验证")
+                if isinstance(error, GitTimeout):
+                    self._refresh_after = monotonic() + _READ_RETRY_DELAY
             if automatic:
-                self._set_notice("上次的项目无法打开。请从顶部「最近项目」选择其他仓库。",
-                                 self._last_output, fail=True)
+                prefix = "已打开项目目录。" if browsing else "上次的项目无法打开。"
+                self._set_notice(f"{prefix}{error}", self._last_output, fail=True)
             elif offer_init and isinstance(error, NotRepository):
                 if self._confirm(
                     "初始化 Git 仓库",
@@ -934,56 +965,79 @@ class Workbench(QMainWindow):
         self._load_project("正在读取仓库…", lambda: Repository.open(folder), failed=failed)
 
     def _load_project(self, heading, get_repo, *, initialized=False, failed=None):
-        def load():
-            repo = get_repo()
-            return repo, repo.snapshot(None, _HISTORY_PAGE)
-
-        def done(loaded):
-            self.repo, snapshot = loaded
+        def done(repo):
+            keep_view = (self._unverified_folder is not None
+                         and project_path_key(self._unverified_folder) == project_path_key(repo.root))
+            self._unverified_folder = None
+            self.repo = repo
             self.limit = _HISTORY_PAGE
             self.data = None
+            self._scan_failed = False
+            self._refresh_after = 0.0
             self.collaborators = self.recent_projects.collaborators_for(self.repo.root)
             self._restore_refresh_pending = False
             self._history_target = None
             self._work_diff_path = self._commit_target = self._commit_files_loaded = None
             self._statistics_key = self._statistics_cache = None
             self.statistics.clear("打开统计以查看提交记录。")
+            self.statistics.set_branches(())
+            with QSignalBlocker(self.files), QSignalBlocker(self.branches), QSignalBlocker(self.history):
+                self.files.clear()
+                self.branches.clear()
+                self.history.clear()
             self.work_review.show_files()
+            self.work_review.summary.setText("正在读取工作区…")
             self.commit_review.show_files()
             self.commit_files.clear()
             self.commit_review.summary.setText("选择提交以查看变更文件")
             self._set_restore_feedback("")
             self.checked.clear()
+            self.file_count.setText("—")
+            self.change_badge.hide()
             self.message.clear()
             self._file_stamp = self._loaded_preview = None
             saved = self.recent_projects.remember(self.repo.root)
             self._update_project_picker()
-            self.project_files.set_project(None)
+            if not keep_view:
+                self.project_files.set_project(None)
             self._show_remotes(())
             self.identity_scope.setText(f"应用于当前仓库\n{self.repo.root}")
             self.setWindowTitle(f"{self.repo.root.name} — Git 工作台")
-            self._select_editor_tab(_WORKSPACE)
+            self.head_badge.setText("正在读取 HEAD…")
+            self.head_badge.setToolTip("")
+            self.sync_label.setText("正在读取 Git…")
+            if not keep_view:
+                self._select_editor_tab(_WORKSPACE)
             message = f"Git 已就绪 · {self.repo.root.name}" if initialized else f"已打开 {self.repo.root.name}"
             if not saved:
                 message += " · 最近项目保存失败"
             self._set_notice(message, fail=not saved, success=saved)
-            self._apply_scan(snapshot, None)
 
-        self._action(heading, load, done, failed=failed)
+        self._action(heading, get_repo, done, failed=failed, pool=self._open_pool)
 
     def _refresh_now(self):
+        self._refresh_after = 0.0
+        if self.repo is None and self._unverified_folder is not None:
+            self.open_repo(self._unverified_folder)
+            return
         self._statistics_key = self._statistics_cache = None
         self._refresh_statistics()
         self.refresh()
 
     def refresh(self):
-        if not self.repo or self._polling or self._busy:
+        if self._polling or self._busy or monotonic() < self._refresh_after:
+            return
+        if self.repo is None:
+            if self._unverified_folder is not None and self._refresh_after:
+                self.open_repo(self._unverified_folder)
             return
         repo, previous, limit, epoch = self.repo, self.data, self.limit, self._epoch
         active = self._active_view()
         current_path = self._work_diff_path if active == _WORKSPACE else None
         read_remotes = active == _REMOTES
         self._polling = True
+        if self._scan_failed:
+            self.sync_label.setText("正在重试…")
 
         def scan():
             snapshot = repo.snapshot(previous, limit)
@@ -1004,11 +1058,18 @@ class Workbench(QMainWindow):
                 return
             if error:
                 self._scan_failed = True
+                if isinstance(error, GitTimeout):
+                    self._refresh_after = monotonic() + _READ_RETRY_DELAY
+                self.sync_label.setText("等待重试")
+                if self.data is None:
+                    self.head_badge.setText("Git 状态待刷新")
+                    self.work_review.summary.setText("工作区状态待刷新")
                 self._error(error)
                 if self._restore_refresh_pending:
                     self._set_restore_feedback("恢复提交已创建。读取当前 HEAD 失败，等待下次刷新。", fail=True)
                 self._enable()
             else:
+                self._refresh_after = 0.0
                 if self._scan_failed:
                     self._set_notice("已重新连接到仓库")
                 snapshot, stamp, remotes = result
@@ -1473,7 +1534,7 @@ class Workbench(QMainWindow):
         self.new_button.setEnabled(not self._busy)
         self.open_button.setEnabled(not self._busy)
         self.project_picker.setEnabled(not self._busy and self.project_picker.count() > 0)
-        self.refresh_button.setEnabled(bool(self.repo) and not self._busy)
+        self.refresh_button.setEnabled(bool(self.repo or self._unverified_folder) and not self._busy)
         self.identity_button.setEnabled(bool(self.repo) and not self._busy)
         self.collaborator_button.setEnabled(bool(self.repo) and not self._busy)
         self.statistics.configure.setEnabled(bool(self.repo) and not self._busy)

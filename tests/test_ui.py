@@ -5,6 +5,7 @@ import unittest
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from subprocess import TimeoutExpired
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -13,6 +14,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, QLabel, QPushButton
 
 from git_workbench.collaboration import Collaborators
+from git_workbench.gitrepo import _run
 from git_workbench.gitrepo import (
     Branch, Commit, CommitActivity, CommitAuthor, CommitFile, FileChange, GitFailure, GitResult, Head, NotRepository, PullContext, PullRequest,
     PushContext, PushRequest, Remote, Repository, RestorePlan, Snapshot, WorkState,
@@ -53,6 +55,7 @@ class UserFlowTests(unittest.TestCase):
 
     def close_window(self):
         self.window.timer.stop()
+        self.window._open_pool.waitForDone()
         self.window._pool.waitForDone()
         self.window._statistics_pool.waitForDone()
         self.window._sound_pool.waitForDone()
@@ -171,6 +174,135 @@ class UserFlowTests(unittest.TestCase):
         first = table_background()
         QTest.qWait(360)
         self.assertNotEqual(first, table_background(), "The remote table masks the animated background")
+
+    def test_recent_project_files_open_before_git_verification_and_survive_retry(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-recent-timeout-")
+        self.addCleanup(temporary.cleanup)
+        root = self.repo.root = Path(temporary.name)
+        (root / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        self.window.recent_projects.remember(root)
+        self.show_state("main", (commit("a", "base"),))
+        self.window.timer.stop()
+        release = Event()
+
+        def slow_open(_path):
+            if not release.wait(8):
+                raise AssertionError("The test did not release Git verification")
+            with patch("git_workbench.gitrepo.subprocess.run", side_effect=TimeoutExpired("git rev-parse", 30)):
+                _run(root, "rev-parse", purpose="无法读取所选文件夹的 Git 仓库。")
+
+        with patch.object(Repository, "open", side_effect=slow_open) as opened:
+            try:
+                self.window.open_last_project()
+                self.assertTrue(self.window._busy)
+                self.assertIsNone(self.window.repo)
+                self.window.nav.button(2).click()
+                tree = self.window.project_files.tree
+                self.wait_for(lambda: tree.topLevelItemCount() == 1, "browse before Git verification")
+                tree.setCurrentItem(tree.topLevelItem(0))
+                self.assertIn("int main", self.window.project_files.preview.toPlainText())
+            finally:
+                release.set()
+
+            self.wait_for(lambda: not self.window._busy, "display Git verification timeout")
+            self.assertIsNone(self.window.repo)
+            self.assertIn("git rev-parse", self.window.notice.text())
+            self.assertTrue(self.window.details_button.isEnabled())
+            self.assertTrue(self.window.refresh_button.isEnabled())
+            self.assertFalse(self.window.commit_button.isEnabled())
+            self.window.refresh()
+            opened.assert_called_once()
+            opened.side_effect = None
+            opened.return_value = self.repo
+            self.window.refresh_button.click()
+            self.wait_for(lambda: self.window.data is self.snapshot, "validate Git on retry")
+
+        self.assertIs(self.window.repo, self.repo)
+        self.assertEqual(self.window.tabs.currentIndex(), 2)
+        self.assertIn("int main", self.window.project_files.preview.toPlainText())
+
+    def test_initial_git_timeout_keeps_project_open_and_refresh_can_retry(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-timeout-")
+        self.addCleanup(temporary.cleanup)
+        root = self.repo.root = Path(temporary.name)
+        (root / "driver.c").write_text("int port = 7;\n", encoding="utf-8")
+        self.show_state("main", (commit("a", "base"),))
+        self.window.timer.stop()
+        release = Event()
+
+        def delayed_status(*_):
+            if not release.wait(8):
+                raise AssertionError("The test did not release the first status read")
+            with patch("git_workbench.gitrepo.subprocess.run", side_effect=TimeoutExpired("git status", 30)):
+                _run(root, "status", purpose="无法读取工作区状态。")
+
+        self.repo.snapshot.side_effect = delayed_status
+        try:
+            with patch.object(Repository, "open", return_value=self.repo):
+                self.window.open_repo(root)
+                self.wait_for(lambda: self.window.repo is self.repo and self.window._polling, "open before slow status")
+            self.assertIsNone(self.window.data)
+            self.assertFalse(self.window.commit_button.isEnabled())
+            self.window.nav.button(2).click()
+            tree = self.window.project_files.tree
+            self.wait_for(lambda: tree.topLevelItemCount() == 1, "browse the project during Git read")
+            tree.setCurrentItem(tree.topLevelItem(0))
+            self.assertIn("int port = 7;", self.window.project_files.preview.toPlainText())
+        finally:
+            release.set()
+
+        self.wait_for(lambda: self.window._scan_failed, "report the timed-out Git step")
+        self.assertIs(self.window.repo, self.repo)
+        self.assertIn("git status", self.window.notice.text())
+        self.assertIn("无法读取工作区状态", self.window._last_output)
+        self.assertIn("30 秒", self.window._last_output)
+        self.assertTrue(self.window.details_button.isEnabled())
+        self.assertTrue(self.window.refresh_button.isEnabled())
+        self.window.refresh()
+        self.assertEqual(self.repo.snapshot.call_count, 1)
+
+        self.repo.snapshot.side_effect = None
+        self.repo.snapshot.return_value = self.snapshot
+        self.window.refresh_button.click()
+        self.wait_for(lambda: self.window.data is self.snapshot, "retry promptly on manual refresh")
+        self.assertFalse(self.window._scan_failed)
+        self.assertIn("HEAD aaaaaaaa", self.window.head_badge.text())
+
+    def test_project_switch_can_open_while_an_old_git_read_is_running(self):
+        self.window.timer.stop()
+        self.show_state("main", (commit("a", "old project"),), (FileChange("old.c", working="M"),))
+        old_snapshot = self.snapshot
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.data is old_snapshot, "load first project")
+        started, release = Event(), Event()
+
+        def slow_old_refresh(*_):
+            started.set()
+            if not release.wait(8):
+                raise AssertionError("The test did not release the old status read")
+            return old_snapshot
+
+        self.repo.snapshot.side_effect = slow_old_refresh
+        other = Mock(spec=Repository)
+        other.root = self.repo.root.with_name("other-project")
+        self.show_state("feature", (commit("b", "other project"),))
+        other.snapshot.return_value = self.snapshot
+        try:
+            self.window.refresh()
+            self.wait_for(started.is_set, "start old refresh")
+            with patch.object(Repository, "open", return_value=other):
+                self.window.open_repo(other.root)
+                self.wait_for(lambda: self.window.repo is other, "open another project while old refresh waits")
+            self.assertIsNone(self.window.data)
+            self.assertEqual(self.window.files.topLevelItemCount(), 0)
+            self.assertEqual(self.window.history.topLevelItemCount(), 0)
+            self.assertNotIn("aaaaaaaa", self.window.head_badge.text())
+        finally:
+            release.set()
+
+        self.wait_for(lambda: self.window.data is self.snapshot, "load the new project's Git status")
+        self.assertIn("HEAD bbbbbbbb", self.window.head_badge.text())
 
     def test_open_commit_external_refresh_and_restore_through_window(self):
         path = "firmware/driver.c"
@@ -621,7 +753,8 @@ class UserFlowTests(unittest.TestCase):
             confirm.assert_not_called()
             with patch.object(QFileDialog, "getExistingDirectory", return_value=folder):
                 QTest.mouseClick(self.window.open_button, Qt.MouseButton.LeftButton)
-                self.wait_for(lambda: self.window.repo is self.repo, "initialize selected directory")
+                self.wait_for(lambda: self.window.repo is self.repo and self.window.data is not None,
+                              "initialize selected directory")
             confirm.assert_called_once()
             initialize.assert_called_once_with(folder)
         self.assertIn("等待第一次提交", self.window.head_badge.text())
@@ -663,7 +796,8 @@ class UserFlowTests(unittest.TestCase):
             QDialog, "exec", new=dismiss,
         ):
             QTimer.singleShot(0, self.window.open_last_project)
-            self.wait_for(lambda: self.window.repo is self.repo, "reopen latest project")
+            self.wait_for(lambda: self.window.repo is self.repo and self.window.data is not None,
+                          "reopen latest project")
             self.assertEqual(self.window.project_picker.currentData(), str(recent))
             self.assertIn(str(recent.parent), self.window.project_picker.currentText())
             self.window.push_button.click()
@@ -671,7 +805,8 @@ class UserFlowTests(unittest.TestCase):
 
             index = self.window.project_picker.findData(str(older))
             self.window.project_picker.activated.emit(index)
-            self.wait_for(lambda: self.window.repo is other_repo, "switch from recent projects")
+            self.wait_for(lambda: self.window.repo is other_repo and self.window.data is not None,
+                          "switch from recent projects")
             self.window.push_button.click()
             self.wait_for(lambda: selected == ["gitee", "github"], "select the other project's saved remote")
 

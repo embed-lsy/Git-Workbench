@@ -20,6 +20,10 @@ class NotRepository(GitFailure):
     pass
 
 
+class GitTimeout(GitFailure):
+    pass
+
+
 @dataclass(frozen=True)
 class GitResult:
     code: int
@@ -72,18 +76,25 @@ def _run(
     if english:
         env["LC_ALL"] = "C"
     stdin = {"input": input_data} if input_data is not None else {"stdin": subprocess.DEVNULL}
+    limit = timeout if timeout is not None else (120 if write else 30)
     try:
         completed = subprocess.run(
             ["git", "--no-pager", "--literal-pathspecs", "-c", "i18n.logOutputEncoding=UTF-8",
              "-c", "color.ui=false", "-C", str(root), *args],
-            **stdin, capture_output=True, env=env, timeout=timeout if timeout is not None else (120 if write else 30),
+            **stdin, capture_output=True, env=env, timeout=limit,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError as error:
         raise GitFailure("找不到 Git。请确认 Git for Windows 已加入 PATH。", str(error)) from error
     except subprocess.TimeoutExpired as error:
-        details = GitResult(-1, _decode(error.stdout), _decode(error.stderr)).output
-        raise GitFailure("Git 操作超时。请查看工作区的实际状态后再试。", details) from error
+        step = f"git {args[0]}"
+        output = GitResult(-1, _decode(error.stdout), _decode(error.stderr)).output
+        details = f"{purpose}\n{step} 等待 {limit:g} 秒后超时。"
+        if output:
+            details += f"\n\n{output}"
+        message = ("Git 操作超时。请查看工作区的实际状态后再试。" if write
+                   else f"Git 读取超时（{step}，{limit:g} 秒）。")
+        raise GitTimeout(message, details) from error
     except OSError as error:
         raise GitFailure(purpose, str(error)) from error
 
