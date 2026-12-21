@@ -136,7 +136,7 @@ class StatisticsPage(QWidget):
     filters_changed = Signal()
     commit_requested = Signal(object)
 
-    def __init__(self, configure):
+    def __init__(self):
         super().__init__()
         self.report = None
         self.sidebar = QWidget()
@@ -161,8 +161,6 @@ class StatisticsPage(QWidget):
         header.addWidget(section_title("提交统计", "statistics"))
         self.status = label("打开仓库后查看提交统计。", "quiet")
         header.addWidget(self.status, 1)
-        self.configure = button("协作者设置…", configure, icon_name="user")
-        header.addWidget(self.configure)
         root.addLayout(header)
 
         self.cards_grid = QGridLayout()

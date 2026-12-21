@@ -11,7 +11,7 @@ from unittest.mock import Mock, call, patch
 
 from PySide6.QtCore import QPoint, QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, QLabel, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, QLabel, QListWidget, QPushButton, QWidget
 
 from git_workbench.collaboration import Agent, Collaborators, email_set
 from git_workbench.gitrepo import _run
@@ -411,9 +411,31 @@ class UserFlowTests(unittest.TestCase):
         self.assertEqual(self.window.checked, {path})
         self.assertEqual(self.window.message.toPlainText(), "Review driver module")
 
+        marked_profile = self.window.collaborators
+        unmarked = replace(marked_profile.agents[1], marker="")
+        self.window._save_collaborators(replace(marked_profile, agents=(marked_profile.agents[0], unmarked)))
+        confirmation = []
+
+        def check_optional_marker(dialog):
+            dialog.agent.click()
+            dialog.agent_picker.setCurrentIndex(dialog.agent_picker.findData("zcode"))
+            dialog.agent_email.setCurrentIndex(dialog.agent_email.findText("shared@example.test"))
+            dialog.confirm.click()
+            confirmation.append((dialog.result(), dialog.detail.text()))
+            return QDialog.DialogCode.Rejected
+
+        with patch.object(QDialog, "exec", new=check_optional_marker):
+            self.window.commit_button.click()
+        self.assertEqual(len(confirmation), 1)
+        self.assertEqual(confirmation[0][0], QDialog.DialogCode.Accepted)
+        self.assertIn("共用", confirmation[0][1])
+        self.repo.commit_selected.assert_not_called()
+        self.window._save_collaborators(marked_profile)
+
         def choose_agent(dialog):
             self.assertFalse(dialog.mine.isChecked())
             self.assertIsNone(dialog.author())
+            self.assertFalse(any("协作者" in button.text() for button in dialog.findChildren(QPushButton)))
             dialog.agent.setChecked(True)
             self.assertEqual(dialog.agent_picker.currentIndex(), -1)
             self.assertFalse(dialog.confirm.isEnabled())
@@ -975,7 +997,17 @@ class UserFlowTests(unittest.TestCase):
             self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
             return QDialog.DialogCode.Accepted
 
-        self.window.nav.button(1).click()
+        for index in (1, 5):
+            self.window.nav.button(index).click()
+            self.assertFalse(self.window.collaborator_button.isVisible())
+            self.assertFalse(any(button.isVisible() and "协作者设置" in button.text()
+                                 for button in self.window.findChildren(QPushButton)))
+        self.window.nav.button(4).click()
+        categories = self.window.sidebar_pages.currentWidget()
+        self.assertIsInstance(categories, QListWidget)
+        category = categories.findItems("协作者", Qt.MatchFlag.MatchExactly)[0]
+        categories.setCurrentItem(category)
+        self.assertTrue(self.window.collaborator_button.isVisible())
         with patch.object(QDialog, "exec", new=choose_emails):
             self.window.collaborator_button.click()
         reopened = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))

@@ -1,6 +1,6 @@
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLineEdit, QPushButton,
+    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLineEdit,
     QRadioButton, QVBoxLayout, QWidget,
 )
 
@@ -41,9 +41,6 @@ class CommitDialog(QDialog):
         self.agent_email = QComboBox()
         self.agent_email.setAccessibleName("Agent 作者邮箱")
         fields.addRow("作者邮箱", self.agent_email)
-        self.configure = QPushButton("协作者设置…")
-        self.configure.setAutoDefault(False)
-        fields.addRow("", self.configure)
         layout.addWidget(self.agent_fields)
 
         self.detail = label("", "quiet")
@@ -96,12 +93,7 @@ class CommitDialog(QDialog):
 
     def can_submit(self) -> bool:
         author = self.author()
-        agent = self.selected_agent()
-        return self.mine.isChecked() or bool(
-            agent and author and author.is_valid()
-            and (agent.marker or (len(self._collaborators.email_roles(author.email)) == 1
-                                  and not self._contains_other_marker(agent)))
-        )
+        return self.mine.isChecked() or bool(self.selected_agent() and author and author.is_valid())
 
     def _contains_other_marker(self, selected: Agent) -> bool:
         text = self._message.casefold()
@@ -137,11 +129,11 @@ class CommitDialog(QDialog):
                              if agent.marker and agent.marker.casefold() in self._message.casefold())
             detail = f"提交说明包含 {names} 的标记，提交图会按此标记归类。" if names else ""
         elif not self._agents:
-            detail = "可在「协作者设置…」添加 Agent。"
+            detail = "可在「设置 → 协作者」添加 Agent。"
         elif agent is None:
             detail = "请选择本次使用的 Agent。"
         elif not self.agent_email.count():
-            detail = f"「{agent.name}」还没有作者邮箱，可在「协作者设置…」填写。"
+            detail = f"「{agent.name}」还没有作者邮箱，可在「设置 → 协作者」填写。"
         elif not author.email:
             detail = "请选择本次使用的 Agent 作者邮箱。"
         elif not author.is_valid():
@@ -149,9 +141,9 @@ class CommitDialog(QDialog):
         elif self.commit_message() != self._message:
             detail = f"提交说明末尾会附上「{agent.name}」的标记「{marker}」。Git 提交者记录当前执行提交的身份。"
         elif not marker and len(self._collaborators.email_roles(author.email)) > 1:
-            detail = "此邮箱被多个协作者共用。请为该 Agent 设置独立的提交标记。"
+            detail = "此邮箱被多个协作者共用。可在设置中添加独立标记，帮助提交图识别作者。"
         elif not marker and self._contains_other_marker(agent):
-            detail = "提交说明包含其他 Agent 的标记。请修改说明，或为当前 Agent 设置自己的标记。"
+            detail = "提交说明包含其他 Agent 的标记，可能影响提交图的归类。"
         else:
             detail = "Git 提交者记录当前执行提交的身份。"
         self.detail.setText(detail)

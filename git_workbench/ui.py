@@ -248,7 +248,7 @@ class Workbench(QMainWindow):
         tab_bar.setDrawBase(False)
         tab_bar.setExpanding(False)
         self.project_files = FilesPage(self._submit)
-        self.statistics = StatisticsPage(self._configure_collaborators)
+        self.statistics = StatisticsPage()
         self.statistics.filters_changed.connect(self._refresh_statistics)
         self.statistics.commit_requested.connect(self._open_statistics_commit)
         pages = (
@@ -459,8 +459,10 @@ class Workbench(QMainWindow):
         self.message.textChanged.connect(self._enable)
         commit.addWidget(self.message)
         self.commit_button = self._button_with_sound("提交…", self._commit, sound="commit", primary=True, icon_name="check")
-        self.commit_button.setToolTip("先选择作者，再确认提交勾选的文件")
         commit.addWidget(self.commit_button)
+        self.commit_hint = label("", "quiet")
+        self.commit_hint.setWordWrap(True)
+        commit.addWidget(self.commit_hint)
         layout.addLayout(commit)
 
         row = QHBoxLayout()
@@ -543,8 +545,6 @@ class Workbench(QMainWindow):
         self.role_chips_layout.setSpacing(5)
         legend.addLayout(self.role_chips_layout)
         legend.addStretch(1)
-        self.collaborator_button = button("协作者设置…", self._configure_collaborators, icon_name="user")
-        legend.addWidget(self.collaborator_button)
         layout.addLayout(legend)
 
         self.history = table(["图谱", "提交说明", "分支 / 标签", "协作者", "日期", "短哈希"])
@@ -740,7 +740,7 @@ class Workbench(QMainWindow):
         sections = QListWidget()
         sections.setObjectName("sideList")
         sections.setAccessibleName("设置分类")
-        for name, icon in (("启动", "settings"), ("提交身份", "user"), ("操作音效", "sound")):
+        for name, icon in (("启动", "settings"), ("提交身份", "user"), ("协作者", "user"), ("操作音效", "sound")):
             sections.addItem(QListWidgetItem(toolbar_icon(icon), name))
         sections.setCurrentRow(0)
 
@@ -779,6 +779,18 @@ class Workbench(QMainWindow):
         self.identity_scope.setWordWrap(True)
         content.addWidget(self.identity_scope)
         layout.addWidget(identity)
+
+        collaborators, content = panel(margins=(14, 12, 14, 12), spacing=8)
+        collaborators.setObjectName("settingsCard")
+        row = QHBoxLayout()
+        row.addWidget(section_title("协作者", "user"), 1)
+        self.collaborator_button = button("管理协作者…", self._configure_collaborators, icon_name="user")
+        row.addWidget(self.collaborator_button)
+        content.addLayout(row)
+        self.collaborator_scope = label("", "quiet")
+        self.collaborator_scope.setWordWrap(True)
+        content.addWidget(self.collaborator_scope)
+        layout.addWidget(collaborators)
 
         sounds, content = panel(margins=(14, 12, 14, 12), spacing=8)
         sounds.setObjectName("settingsCard")
@@ -821,7 +833,7 @@ class Workbench(QMainWindow):
         layout.addWidget(sounds)
 
         layout.addStretch(1)
-        anchors = (startup, identity, sounds)
+        anchors = (startup, identity, collaborators, sounds)
         sections.currentRowChanged.connect(lambda row: page.ensureWidgetVisible(anchors[row], 0, 10) if row >= 0 else None)
         return sections, page
 
@@ -1772,7 +1784,10 @@ class Workbench(QMainWindow):
         self.refresh_button.setEnabled(bool(self.repo or self._unverified_folder) and not self._busy)
         self.identity_button.setEnabled(bool(self.repo) and not self._busy)
         self.collaborator_button.setEnabled(bool(self.repo) and not self._busy)
-        self.statistics.configure.setEnabled(bool(self.repo) and not self._busy)
+        self.collaborator_scope.setText(
+            f"{self.repo.root.name} · 管理本人邮箱、Agent 名单和提交标记。"
+            if self.repo else "打开仓库后可管理该项目的协作者。"
+        )
         self.work_review.details_button.setEnabled(bool(ready and self._file()))
         self.commit_review.details_button.setEnabled(bool(
             ready and self._commit_file() and self._commit_files_loaded == self._commit_target
@@ -1780,7 +1795,28 @@ class Workbench(QMainWindow):
         self.select_all.setEnabled(bool(normal and work.changes))
         self.select_all.setText("取消勾选" if self.checked and len(self.checked) == len(work.changes) else "全部勾选")
         self.message.setEnabled(on_branch)
-        self.commit_button.setEnabled(on_branch and bool(self.checked) and bool(self.message.toPlainText().strip()))
+        if self._busy:
+            commit_reason = "等待当前 Git 操作完成。"
+        elif self._scan_failed:
+            commit_reason = "Git 状态读取失败。点击「刷新」重试。"
+        elif work is None:
+            commit_reason = "等待读取仓库状态。" if self.repo else "请先打开仓库。"
+        elif not normal:
+            commit_reason = "请先处理工作区的冲突或正在进行的 Git 操作。"
+        elif not on_branch:
+            commit_reason = "请先切换到一个本地分支。"
+        elif not work.changes:
+            commit_reason = "工作区没有可提交的变更。"
+        elif not self.checked:
+            commit_reason = "请勾选要提交的文件。"
+        elif not self.message.toPlainText().strip():
+            commit_reason = "请填写提交说明。"
+        else:
+            commit_reason = ""
+        self.commit_button.setEnabled(not commit_reason)
+        self.commit_button.setToolTip(commit_reason or "先选择作者，再确认提交勾选的文件。")
+        self.commit_hint.setText(commit_reason)
+        self.commit_hint.setVisible(bool(commit_reason and (self.repo or self._unverified_folder)))
         self.commit_button.setText(f"提交 {len(self.checked)} 项…" if self.checked else "提交…")
         self.create_button.setEnabled(has_commit)
         self.switch_button.setEnabled(another_branch)
@@ -1812,11 +1848,6 @@ class Workbench(QMainWindow):
         paths = tuple(sorted(self.checked))
         dialog = CommitDialog(self, head.branch, len(paths), self.message.toPlainText(), self.collaborators)
 
-        def configure():
-            self._configure_collaborators()
-            dialog.set_collaborators(self.collaborators)
-
-        dialog.configure.clicked.connect(configure)
         if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.can_submit():
             return
         author, message = dialog.author(), dialog.commit_message()
