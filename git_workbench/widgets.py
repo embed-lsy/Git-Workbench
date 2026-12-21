@@ -93,6 +93,8 @@ QTreeView::item:selected, QListWidget::item:selected { background: #294966; colo
 QHeaderView, QTableView QTableCornerButton::section { background: transparent; }
 QHeaderView::section { background: rgba(10, 16, 29, 74); color: #cbd4e6; padding: 5px 7px;
     border: none; border-bottom: 1px solid rgba(187, 202, 239, 38); }
+QTableView#commitHeatmap QTableCornerButton::section { background: rgba(10, 16, 29, 74);
+    border: none; border-bottom: 1px solid rgba(187, 202, 239, 38); }
 QPlainTextEdit, QLineEdit, QComboBox { color: #d4d4d4; background: #252526;
     border: 1px solid #414141; border-radius: 4px; padding: 4px 7px;
     selection-background-color: #264f78; selection-color: #ffffff; }

@@ -1,7 +1,7 @@
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QSplitter,
+    QAbstractItemView, QComboBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QListWidget, QSplitter,
     QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -17,28 +17,31 @@ class CommitTrend(QWidget):
         self.weeks = ()
         self.roles = ()
         self.names = {}
-        self._colors = {}
+        self.colors = {}
         self._bars = []
-        self.setMinimumHeight(125)
+        self.setMinimumSize(180, 125)
         self.setMouseTracking(True)
         self.setAccessibleName("每周提交趋势")
 
-    def set_weeks(self, weeks, roles=(), names=None):
+    def set_weeks(self, weeks, roles=(), names=None, colors=None):
         self.weeks = weeks
         self.roles = roles
         self.names = names or {}
+        self.colors = colors or {}
         self._bars.clear()
+        self.setToolTip("")
+        self.unsetCursor()
         self.update()
 
     def paintEvent(self, event):
         self._bars.clear()
         painter = QPainter(self)
-        if not self.weeks or not any(groups for _, groups in self.weeks):
+        largest = max((sum(map(len, groups.values())) for _, groups in self.weeks), default=0)
+        if not largest:
             painter.setPen(QColor("#a7a7a7"))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "所选范围没有普通提交")
             return
         graph = QRectF(42, 9, self.width() - 54, self.height() - 34)
-        largest = max(sum(map(len, groups.values())) for _, groups in self.weeks)
         scale = ((largest + 3) // 4) * 4
         slot = graph.width() / len(self.weeks)
         bar_width = min(32, slot * 0.68)
@@ -58,16 +61,13 @@ class CommitTrend(QWidget):
                 if count:
                     height = count * graph.height() / scale
                     block = QRectF(x - bar_width / 2, y - height, bar_width, height)
-                    painter.fillRect(block, QColor(self._colors[role]))
+                    painter.fillRect(block, QColor(self.colors[role]))
                     self._bars.append((block, week, role, count))
                     y -= height
             if index % label_step == 0:
                 painter.setPen(QColor("#a7a7a7"))
                 painter.drawText(QRectF(x - 25, graph.bottom() + 3, 50, 17),
                                  Qt.AlignmentFlag.AlignCenter, week[5:])
-
-    def set_colors(self, colors):
-        self._colors = colors
 
     def _at(self, point):
         return next(((week, role, count) for rect, week, role, count in self._bars if rect.contains(point)), None)
@@ -170,29 +170,49 @@ class StatisticsPage(QWidget):
 
         body = QSplitter(Qt.Orientation.Vertical)
         body.setChildrenCollapsible(False)
-        charts = QSplitter()
+        charts = QSplitter(Qt.Orientation.Horizontal)
         charts.setChildrenCollapsible(False)
         trend_panel, content = panel(margins=(7, 5, 7, 5), spacing=3)
-        content.addWidget(section_title("每周提交", "statistics"))
+        content.addWidget(section_title("每周提交趋势", "statistics"))
         self.trend = CommitTrend()
-        self.trend.selected.connect(self._week_selected)
+        self.trend.selected.connect(self._show_week)
         content.addWidget(self.trend, 1)
         charts.addWidget(trend_panel)
 
-        modules_panel, content = panel(margins=(7, 5, 7, 5), spacing=3)
-        content.addWidget(section_title("模块改动", "folder"))
-        self.modules = QTableWidget(0, 1)
-        self.modules.setHorizontalHeaderLabels(["模块"])
-        self.modules.verticalHeader().hide()
-        self.modules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.modules.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.modules.cellClicked.connect(self._module_selected)
-        content.addWidget(self.modules, 1)
-        charts.addWidget(modules_panel)
-        charts.setSizes([460, 420])
+        heatmap_panel, content = panel(margins=(7, 5, 7, 5), spacing=3)
+        content.addWidget(section_title("每周提交热力图", "statistics"))
+        self.heatmap = QTableWidget()
+        self.heatmap.setObjectName("commitHeatmap")
+        self.heatmap.setAccessibleName("每周提交热力图")
+        self.heatmap.setCornerButtonEnabled(False)
+        self.heatmap.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.heatmap.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.heatmap.horizontalHeader().setMinimumSectionSize(50)
+        self.heatmap.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.heatmap.verticalHeader().setDefaultSectionSize(24)
+        self.heatmap.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.heatmap.cellClicked.connect(self._week_selected)
+        content.addWidget(self.heatmap, 1)
+        charts.addWidget(heatmap_panel)
+        charts.setSizes([380, 620])
         body.addWidget(charts)
 
-        detail, content = panel(margins=(4, 4, 4, 3), spacing=4)
+        changes, content = panel(margins=(7, 5, 7, 5), spacing=4)
+        change_grid = QGridLayout()
+        change_grid.setHorizontalSpacing(12)
+        change_grid.setVerticalSpacing(4)
+        change_grid.setColumnStretch(1, 1)
+        change_grid.setRowStretch(1, 1)
+        content.addLayout(change_grid, 1)
+        change_grid.addWidget(section_title("模块改动", "folder"), 0, 0)
+        self.modules = QListWidget()
+        self.modules.setAccessibleName("模块改动")
+        self.modules.setMaximumWidth(180)
+        self.modules.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.modules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.modules.currentRowChanged.connect(self._module_selected)
+        change_grid.addWidget(self.modules, 1, 0)
+
         actions = QHBoxLayout()
         self.detail_title = label("提交明细", "quiet")
         actions.addWidget(self.detail_title, 1)
@@ -201,7 +221,7 @@ class StatisticsPage(QWidget):
         for control in (self.merge_button, self.reset_button):
             control.setObjectName("toolbarButton")
             actions.addWidget(control)
-        content.addLayout(actions)
+        change_grid.addLayout(actions, 0, 1)
         self.details = QTableView()
         self.details_model = ActivityTable(self.details)
         self.details.setModel(self.details_model)
@@ -214,9 +234,9 @@ class StatisticsPage(QWidget):
         self.details.setColumnWidth(2, 260)
         self.details.horizontalHeader().setStretchLastSection(True)
         self.details.doubleClicked.connect(self._open_entry)
-        content.addWidget(self.details, 1)
-        body.addWidget(detail)
-        body.setSizes([220, 260])
+        change_grid.addWidget(self.details, 1, 1)
+        body.addWidget(changes)
+        body.setSizes([225, 320])
         root.addWidget(body, 1)
         self.clear("打开仓库后查看提交统计。")
 
@@ -248,14 +268,29 @@ class StatisticsPage(QWidget):
             content.addWidget(number)
             self.numbers[role] = number
             self.cards_grid.addWidget(card, index // 4, index % 4)
-        self.modules.setColumnCount(1 + len(roles))
-        self.modules.setHorizontalHeaderLabels(["模块", *(names.get(role, role) for role in roles)])
-        for column in range(1, 1 + len(roles)):
-            self.modules.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.details_model.names = names
         self.details_model.colors = colors
-        self.trend.set_colors(colors)
-        self.trend.set_weeks(self.trend.weeks, roles, names)
+
+    def _show_heatmap(self, weeks, roles, names, colors):
+        self.heatmap.clear()
+        self.heatmap.setRowCount(len(roles))
+        self.heatmap.setColumnCount(len(weeks))
+        self.heatmap.setHorizontalHeaderLabels([week[5:] for week, _ in weeks])
+        self.heatmap.setVerticalHeaderLabels([names.get(role, role) for role in roles])
+        peak = max((len(entries) for _, groups in weeks for entries in groups.values()), default=1)
+        for row, role in enumerate(roles):
+            hue = QColor(colors[role])
+            channels = (hue.red(), hue.green(), hue.blue())
+            name = names.get(role, role)
+            for column, (week, groups) in enumerate(weeks):
+                count = len(groups.get(role, ()))
+                item = QTableWidgetItem(str(count))
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item.setToolTip(f"{week} 当周 · {name} · {count} 次提交")
+                if count:
+                    fraction = 0.18 + 0.37 * count / peak
+                    item.setBackground(QColor(*(round(32 + (channel - 32) * fraction) for channel in channels)))
+                self.heatmap.setItem(row, column, item)
 
     def clear(self, status):
         self.report = None
@@ -264,7 +299,9 @@ class StatisticsPage(QWidget):
         for number in self.numbers.values():
             number.setText("—")
         self.trend.set_weeks(())
-        self.modules.setRowCount(0)
+        self.heatmap.setRowCount(0)
+        self.heatmap.setColumnCount(0)
+        self.modules.clear()
         self._show_all()
 
     def show_report(self, report, names, colors):
@@ -275,24 +312,17 @@ class StatisticsPage(QWidget):
         self.status.setToolTip("所选日期、分支范围内，自己和 Agent 都改动过的路径数。")
         for role in roles:
             self.numbers[role].setText(str(report.totals[role]))
-        self.trend.set_weeks(report.weeks, roles, names)
-        self.modules.setRowCount(len(report.modules))
-        peak = max((len(entries) for _, groups in report.modules for entries in groups.values()), default=1)
-        for row, (folder, groups) in enumerate(report.modules):
-            self.modules.setItem(row, 0, QTableWidgetItem(folder))
-            for column, role in enumerate(roles, 1):
-                count = len(groups.get(role, ()))
-                item = QTableWidgetItem(str(count))
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if count:
-                    hue = QColor(colors[role])
-                    fraction = 0.18 + 0.37 * count / peak
-                    item.setBackground(QColor(*(round(32 + (channel - 32) * fraction)
-                                                for channel in (hue.red(), hue.green(), hue.blue()))))
-                self.modules.setItem(row, column, item)
+        self.trend.set_weeks(report.weeks, roles, names, colors)
+        self._show_heatmap(report.weeks, roles, names, colors)
+        self.modules.clear()
+        for row, (folder, _) in enumerate(report.modules):
+            self.modules.addItem(folder)
+            self.modules.item(row).setToolTip(folder)
         self._show_all()
 
     def _show_entries(self, title, entries, module=""):
+        if not module:
+            self.modules.setCurrentRow(-1)
         self.detail_title.setText(f"{title} · {len(entries)} 项")
         self.details_model.show_entries(entries, module)
 
@@ -306,21 +336,25 @@ class StatisticsPage(QWidget):
         if self.report:
             self._show_entries("合并提交", self.report.merges)
 
-    def _week_selected(self, week, role):
+    def _week_selected(self, row, column):
+        if not self.report:
+            return
+        week, _ = self.report.weeks[column]
+        self._show_week(week, self.report.roles[row])
+
+    def _show_week(self, week, role):
+        if not self.report:
+            return
         groups = dict(self.report.weeks)[week]
         caption = self.details_model.names.get(role, role)
         self._show_entries(f"{week} 当周 · {caption}", groups.get(role, ()))
 
-    def _module_selected(self, row, column):
-        if not self.report:
+    def _module_selected(self, row):
+        if not self.report or row < 0:
             return
         name, groups = self.report.modules[row]
-        if column:
-            role = self.report.roles[column - 1]
-            caption = self.details_model.names.get(role, role)
-            self._show_entries(f"{name} · {caption}", groups.get(role, ()), name)
-        else:
-            self._show_entries(name, tuple(entry for rows in groups.values() for entry in rows), name)
+        entries = tuple(entry for rows in groups.values() for entry in rows)
+        self._show_entries(name, entries, name)
 
     def _open_entry(self, index):
         self.commit_requested.emit(self.details_model.entries[index.row()].activity.commit)
