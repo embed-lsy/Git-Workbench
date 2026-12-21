@@ -11,9 +11,9 @@ from unittest.mock import Mock, call, patch
 
 from PySide6.QtCore import QPoint, QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, QLabel, QPushButton, QWidget
 
-from git_workbench.collaboration import Collaborators
+from git_workbench.collaboration import Agent, Collaborators, email_set
 from git_workbench.gitrepo import _run
 from git_workbench.gitrepo import (
     Branch, Commit, CommitActivity, CommitAuthor, CommitFile, FileChange, GitFailure, GitResult, Head, NotRepository, PullContext, PullRequest,
@@ -390,7 +390,9 @@ class UserFlowTests(unittest.TestCase):
             self.window.open_repo(self.repo.root)
             self.wait_for(lambda: self.window.data is not None, "open firmware project")
         self.window._save_collaborators(Collaborators(
-            frozenset({"shared@example.test"}), frozenset({"shared@example.test", "agent-alt@example.test"}), "[Agent]",
+            frozenset({"shared@example.test"}),
+            (Agent("chatgpt", "ChatGPT", email_set("shared@example.test"), "[ChatGPT]"),
+             Agent("zcode", "ZCode", email_set("shared@example.test, agent-alt@example.test"), "[Agent]")),
         ))
         self.window.files.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
         self.window.message.setPlainText("Review driver module")
@@ -413,9 +415,17 @@ class UserFlowTests(unittest.TestCase):
             self.assertFalse(dialog.mine.isChecked())
             self.assertIsNone(dialog.author())
             dialog.agent.setChecked(True)
-            dialog.agent_emails.setCurrentRow(-1)
+            self.assertEqual(dialog.agent_picker.currentIndex(), -1)
             self.assertFalse(dialog.confirm.isEnabled())
-            dialog.agent_emails.setCurrentRow(1)
+            dialog.agent_picker.setCurrentIndex(dialog.agent_picker.findData("chatgpt"))
+            self.assertEqual(dialog.agent_name.text(), "ChatGPT")
+            dialog.agent_picker.setCurrentIndex(dialog.agent_picker.findData("zcode"))
+            self.assertEqual(dialog.agent_picker.currentText(), "ZCode")
+            self.assertEqual(dialog.agent_name.text(), "ZCode")
+            self.assertEqual(dialog.agent_email.count(), 2)
+            dialog.agent_email.setCurrentIndex(-1)
+            self.assertFalse(dialog.confirm.isEnabled())
+            dialog.agent_email.setCurrentIndex(1)
             dialog.agent_name.setText("Firmware Agent")
             self.assertTrue(dialog.confirm.isEnabled())
             return QDialog.DialogCode.Accepted
@@ -433,7 +443,7 @@ class UserFlowTests(unittest.TestCase):
         self.wait_for(lambda: self.window.data.history[0] == revised, "refresh reviewed Agent commit")
         self.repo.commit_selected.assert_called_once_with((path,), revised.message, head,
                                                          author=CommitAuthor("Firmware Agent", "shared@example.test"))
-        self.assertEqual(self.window.collaborators.role(revised), "agent")
+        self.assertEqual(self.window.collaborators.role(revised), "agent:zcode")
 
     def test_action_sound_plays_at_configured_volume_and_settings_survive_restart(self):
         temporary = tempfile.TemporaryDirectory(prefix="workbench-audio-")
@@ -517,15 +527,17 @@ class UserFlowTests(unittest.TestCase):
         with patch.object(Repository, "open", return_value=self.repo):
             self.window.open_repo(self.repo.root)
             self.wait_for(lambda: self.window.data is not None, "open project")
-        self.window._save_collaborators(Collaborators(frozenset({"me@example.test"}), frozenset({"agent@example.test"})))
+        self.window._save_collaborators(Collaborators(
+            frozenset({"me@example.test"}), (Agent("bot", "Bot", email_set("agent@example.test")),),
+        ))
         self.window.nav.button(1).click()
         self.window.graph_mode.setCurrentIndex(1)
         graph_rows = [self.window.history.topLevelItem(row).data(0, Qt.ItemDataRole.UserRole) for row in range(3)]
         self.assertEqual([row.lane for row in graph_rows], [0, 2, 0])
-        self.assertEqual([row.role for row in graph_rows], ["mine", "agent", "mine"])
+        self.assertEqual([row.role for row in graph_rows], ["mine", "agent:bot", "mine"])
         self.assertTrue(any(edge.left == 0 and edge.right == 2 for edge in graph_rows[0].edges))
-        self.window.role_focus.button(1).click()
-        self.assertEqual(self.window.history_graph.focus_role, "agent")
+        self.window.role_chips["agent:bot"].click()
+        self.assertEqual(self.window.history_graph.focus_role, "agent:bot")
         self.wait_for(lambda: self.window.commit_files.topLevelItemCount() == 2, "list changed commit files")
         self.assertEqual(self.window.commit_review.currentIndex(), 0)
         self.repo.commit_diff.assert_not_called()
@@ -540,10 +552,10 @@ class UserFlowTests(unittest.TestCase):
         stats = self.window.statistics
         self.wait_for(lambda: stats.report is not None, "read submission statistics")
         self.assertEqual(stats.numbers["mine"].text(), "2")
-        self.assertEqual(stats.numbers["agent"].text(), "1")
+        self.assertEqual(stats.numbers["agent:bot"].text(), "1")
         self.assertEqual(stats.report.shared_files, 1)
         self.wait_for(lambda: bool(stats.trend._bars), "paint the commit trend")
-        bar = next(rect for rect, _, role, _ in stats.trend._bars if role == "agent")
+        bar = next(rect for rect, _, role, _ in stats.trend._bars if role == "agent:bot")
         QTest.mouseClick(stats.trend, Qt.MouseButton.LeftButton, pos=bar.center().toPoint())
         self.assertEqual(stats.details_model.rowCount(), 1)
         row = next(row for row in range(stats.modules.rowCount()) if stats.modules.item(row, 0).text() == "src")
@@ -910,11 +922,15 @@ class UserFlowTests(unittest.TestCase):
         settings_path = str(root / "preferences.ini")
         saved = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
         original = Collaborators(frozenset({"me@example.test", "lab@example.test"}),
-                                 frozenset({"agent@example.test"}), "[old project]", {"a" * 40: "mine"})
+                                 (Agent("legacy", "Agent", frozenset({"agent@example.test"}), "[old project]"),),
+                                 {"a" * 40: "mine"})
         saved.remember(root / "old-board")
         saved.remember_collaborators(root / "old-board", original)
         saved.remember(root / "another-board")
-        saved.remember_collaborators(root / "another-board", replace(original, marker="[other project]"))
+        saved.remember_collaborators(
+            root / "another-board",
+            replace(original, agents=(replace(original.agents[0], marker="[other project]"),)),
+        )
 
         self.close_window()
         self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
@@ -927,20 +943,36 @@ class UserFlowTests(unittest.TestCase):
 
         def choose_emails(dialog):
             form = dialog.findChild(QFormLayout)
-            role = QFormLayout.ItemRole.FieldRole
-            my_row, agent_row = (form.itemAt(row, role).layout() for row in range(2))
-            mine, my_picker = (my_row.itemAt(i).widget() for i in range(2))
-            agent, agent_picker = (agent_row.itemAt(i).widget() for i in range(2))
-            marker = form.itemAt(2, role).widget()
+            field_role = QFormLayout.ItemRole.FieldRole
+            mine_row = form.itemAt(0, field_role).layout()
+            mine, my_picker = (mine_row.itemAt(i).widget() for i in range(2))
+            row = dialog.findChild(QWidget, "agentRows").layout().itemAt(0).widget().layout()
+            name, emails, marker, agent_picker = (row.itemAt(i).widget() for i in range(4))
             self.assertEqual([action.text() for action in my_picker.menu().actions()],
                              ["lab@example.test", "me@example.test"])
             self.assertEqual([action.text() for action in agent_picker.menu().actions()], ["agent@example.test"])
-            self.assertEqual((mine.text(), agent.text(), marker.text()), ("", "", ""))
+            self.assertEqual(name.text(), "ChatGPT")
+            self.assertEqual((emails.text(), marker.text()), ("", ""))
             my_picker.menu().actions()[1].trigger()
             self.assertEqual(mine.text(), "me@example.test")
             mine.setText(mine.text() + ", alias@example.test")
             agent_picker.menu().actions()[0].trigger()
+            self.assertEqual(emails.text(), "agent@example.test")
             marker.setText("[new project]")
+            rows = dialog.findChild(QWidget, "agentRows").layout()
+            rows.itemAt(2).widget().layout().itemAt(4).widget().click()
+            next(button for button in dialog.findChildren(QPushButton) if button.text() == "添加 Agent…").click()
+            new_row = rows.itemAt(rows.count() - 1).widget().layout()
+            new_row.itemAt(0).widget().setText("chatgpt")
+            save = next(button for button in dialog.findChildren(QPushButton) if button.text() == "保存")
+            save.click()
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+            self.assertTrue(any("已存在" in label.text() for label in dialog.findChildren(QLabel)))
+            new_row.itemAt(0).widget().setText("Firmware Bot")
+            new_row.itemAt(1).widget().setText("bot@example.test")
+            new_row.itemAt(2).widget().setText("[Firmware Bot]")
+            save.click()
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
             return QDialog.DialogCode.Accepted
 
         self.window.nav.button(1).click()
@@ -948,9 +980,14 @@ class UserFlowTests(unittest.TestCase):
             self.window.collaborator_button.click()
         reopened = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
         self.assertEqual(reopened.collaborators_for(root / "old-board"), original)
-        self.assertEqual(reopened.collaborators_for(self.repo.root), Collaborators(
-            frozenset({"me@example.test", "alias@example.test"}), frozenset({"agent@example.test"}), "[new project]",
-        ))
+        profile = reopened.collaborators_for(self.repo.root)
+        self.assertEqual(profile.mine, frozenset({"me@example.test", "alias@example.test"}))
+        self.assertEqual([agent.id for agent in profile.agents], ["chatgpt", "deepseek", "zcode", "firmware-bot"])
+        first = profile.agents[0]
+        self.assertEqual((first.name, first.emails, first.marker),
+                         ("ChatGPT", frozenset({"agent@example.test"}), "[new project]"))
+        self.assertEqual([agent.emails for agent in profile.agents[1:3]], [frozenset()] * 2)
+        self.assertEqual(profile.agents[-1].marker, "[Firmware Bot]")
         self.assertIn("alias@example.test", reopened.author_email_choices()[0])
 
     def test_remote_name_dropdown_shows_saved_address_and_allows_new_name(self):

@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
-from .collaboration import ROLE_COLORS, ROLES
 from .gitrepo import Commit
 from .icons import toolbar_icon
 
@@ -530,6 +529,7 @@ class _GraphRow:
     color: int
     edges: tuple[_Edge, ...]
     role: str = ""
+    hue: str = ""
 
 
 def graph_rows(commits: tuple[Commit, ...], roles: tuple[str, ...] = ()) -> tuple[list[_GraphRow], int]:
@@ -565,8 +565,8 @@ def graph_rows(commits: tuple[Commit, ...], roles: tuple[str, ...] = ()) -> tupl
     return rows, width
 
 
-def collaborator_graph_rows(commits: tuple[Commit, ...], roles: tuple[str, ...]) -> tuple[list[_GraphRow], int]:
-    lanes = {role: index * 2 for index, role in enumerate(ROLES)}
+def collaborator_graph_rows(commits: tuple[Commit, ...], roles: tuple[str, ...],
+                            lanes: dict[str, float], colors: dict[str, str]) -> tuple[list[_GraphRow], int]:
     destinations = dict(zip((commit.oid for commit in commits), roles, strict=True))
     pending: dict[str, tuple[float, str]] = {}
     rows = []
@@ -593,13 +593,13 @@ def collaborator_graph_rows(commits: tuple[Commit, ...], roles: tuple[str, ...])
                         rail = max(lanes.values()) + 2.0
                         while rail in occupied:
                             rail += 0.35
-                color = ROLE_COLORS[role] if role == target else "#74818e"
+                color = colors[role] if role == target else "#74818e"
                 pending[parent] = rail, color
                 occupied.add(rail)
                 width = max(width, int(rail + 1.9))
             rail, color = pending[parent]
             edges.append(_Edge(lane, rail, color, 0.5, 1))
-        rows.append(_GraphRow(lane, 0, tuple(edges), role))
+        rows.append(_GraphRow(lane, 0, tuple(edges), role, colors[role]))
     return rows, width
 
 
@@ -607,6 +607,7 @@ class GraphDelegate(QStyledItemDelegate):
     def __init__(self, parent):
         super().__init__(parent)
         self.focus_role = ""
+        self.unit = 17
 
     def paint(self, painter, option, index):
         super().paint(painter, option, index)
@@ -621,7 +622,7 @@ class GraphDelegate(QStyledItemDelegate):
         left = option.rect.left() + 11
         top, height = option.rect.top(), option.rect.height()
         for edge in row.edges:
-            x1, x2 = left + edge.left * 17, left + edge.right * 17
+            x1, x2 = left + edge.left * self.unit, left + edge.right * self.unit
             y1, y2 = top + height * edge.start, top + height * edge.end
             middle = (y1 + y2) / 2
             path = QPainterPath()
@@ -631,6 +632,6 @@ class GraphDelegate(QStyledItemDelegate):
             painter.setPen(QPen(QColor(hue), 1.8))
             painter.drawPath(path)
         painter.setPen(QPen(QColor("#111a29"), 1.25))
-        painter.setBrush(QColor(ROLE_COLORS.get(row.role, _COLORS[row.color % len(_COLORS)])))
-        painter.drawEllipse(left + row.lane * 17 - 4, top + height // 2 - 4, 8, 8)
+        painter.setBrush(QColor(row.hue) if row.hue else QColor(_COLORS[row.color % len(_COLORS)]))
+        painter.drawEllipse(left + row.lane * self.unit - 4, top + height // 2 - 4, 8, 8)
         painter.restore()

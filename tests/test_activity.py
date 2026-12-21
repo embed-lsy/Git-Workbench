@@ -1,12 +1,14 @@
+import json
 import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from git_workbench.collaboration import Collaborators, activity_report, email_set
-from git_workbench.gitrepo import CommitFile, Repository
+from git_workbench.collaboration import Agent, Collaborators, activity_report, email_set
+from git_workbench.gitrepo import Commit, CommitFile, Repository
 
 
 class GitActivityTests(unittest.TestCase):
@@ -59,20 +61,60 @@ class GitActivityTests(unittest.TestCase):
                     "调试": ("docs/check.txt",), "合并": (), "空提交": (),
                 })
                 profile = Collaborators(email_set("me@example.test, shared@example.test"),
-                                        email_set("shared@example.test"), "[Agent]")
+                                        (Agent("agent", "Agent", email_set("shared@example.test"), "[Agent]"),))
                 report = activity_report(rows, profile, "2024-10-27", "2024-10-27")
+                self.assertEqual(report.roles, ("mine", "agent:agent", "other", "unknown"))
                 self.assertEqual(report.totals["mine"], 3)
-                self.assertEqual(report.totals["agent"], 1)
+                self.assertEqual(report.totals["agent:agent"], 1)
                 self.assertEqual(len(report.merges), 1)
                 self.assertEqual(len(dict(report.modules)["src"]["mine"]), 2)
                 self.assertEqual(repo.commit_activity((history["空提交"].oid,), "2024-10-28", "2024-10-28"), ())
 
     def test_shared_identity_marker_and_local_override(self):
-        from git_workbench.gitrepo import Commit
-
         email = "shared@example.test"
         value = Commit("a" * 40, (), "Shared", "2024-10-27", "", "整理代码", email, "整理代码")
-        base = Collaborators(email_set(email), email_set(email.upper()), "[Agent]")
+        base = Collaborators(email_set(email), (Agent("agent", "Agent", email_set(email.upper()), "[Agent]"),))
         self.assertEqual(base.role(value), "unknown")
-        override = Collaborators(base.mine, base.agent, base.marker, {value.oid: "mine"})
+        override = Collaborators(base.mine, base.agents, {value.oid: "mine"})
         self.assertEqual(Collaborators.decode(override.encode()).role(value), "mine")
+
+    def test_fresh_profile_seeds_default_agents_and_saved_empty_list_is_kept(self):
+        fresh = Collaborators.decode("")
+        self.assertEqual([agent.id for agent in fresh.agents], ["chatgpt", "deepseek", "trae", "zcode"])
+        self.assertEqual([agent.name for agent in fresh.agents], ["ChatGPT", "DeepSeek", "Trae", "ZCode"])
+        empty = Collaborators.decode(json.dumps({"mine": [], "agents": [], "overrides": {}}))
+        self.assertEqual(empty.agents, ())
+
+    def test_legacy_profile_becomes_one_named_agent(self):
+        legacy = json.dumps({"mine": ["me@example.test"], "agent": ["agent@example.test"],
+                             "marker": "[Agent]", "overrides": {"a" * 40: "agent", "b" * 40: "mine"}})
+        profile = Collaborators.decode(legacy)
+        self.assertEqual(tuple(agent.name for agent in profile.agents),
+                         ("Agent", "ChatGPT", "DeepSeek", "Trae", "ZCode"))
+        agent = profile.agents[0]
+        self.assertEqual((agent.id, agent.name, agent.emails, agent.marker),
+                         ("agent", "Agent", frozenset({"agent@example.test"}), "[Agent]"))
+        self.assertEqual(profile.overrides, {"a" * 40: "agent:agent", "b" * 40: "mine"})
+        self.assertEqual(Collaborators.decode(profile.encode()), profile)
+
+    def test_named_agents_match_email_marker_and_survive_removed_agent(self):
+        value = Commit("a" * 40, (), "Bot", "2026-01-01", "", "do work", "zcode@example.test")
+        profile = Collaborators(
+            email_set("me@example.test"),
+            (Agent("zcode", "ZCode", email_set("zcode@example.test"), "[ZCode]"),
+             Agent("gpt", "ChatGPT", email_set("gpt@example.test"), "[ChatGPT]")),
+        )
+        self.assertEqual(profile.role(value), "agent:zcode")
+        self.assertEqual(profile.role_name("agent:zcode"), "ZCode")
+        self.assertEqual(profile.role_color("mine"), "#63adff")
+        self.assertEqual(profile.role_color("agent:zcode"), "#c29bf2")
+        self.assertEqual(profile.role_color("agent:gpt"), "#4dd4ba")
+        marked = replace(value, message="do work\n\n[ChatGPT]", email="me@example.test")
+        self.assertEqual(profile.role(marked), "agent:gpt")
+        stale = replace(profile, overrides={value.oid: "agent:gone"})
+        self.assertEqual(stale.role(value), "agent:zcode")
+        shared = replace(profile, agents=(profile.agents[0], replace(profile.agents[1], emails=profile.agents[0].emails)))
+        self.assertEqual(shared.role(value), "unknown")
+        ambiguous = replace(value, message="Review [ZCode] and [ChatGPT]")
+        self.assertEqual(shared.role(ambiguous), "unknown")
+        self.assertEqual(shared.role(replace(ambiguous, message=ambiguous.message + "\n\n[ChatGPT]")), "agent:gpt")

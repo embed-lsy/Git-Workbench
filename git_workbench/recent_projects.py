@@ -100,7 +100,8 @@ class RecentProjects:
         for project in self._projects.values():
             profile = self.collaborators_for(project.path)
             mine.update(profile.mine)
-            agent.update(profile.agent)
+            for configured in profile.agents:
+                agent.update(configured.emails)
         return sorted(mine), sorted(agent)
 
     def remember_collaborators(self, folder: str | Path, profile: Collaborators) -> bool:

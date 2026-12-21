@@ -1,11 +1,11 @@
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QSplitter,
+    QAbstractItemView, QComboBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QSplitter,
     QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .collaboration import ROLE_COLORS, ROLE_NAMES, ROLES, module_name
+from .collaboration import module_name
 from .widgets import button, label, panel, section_title
 
 
@@ -15,13 +15,18 @@ class CommitTrend(QWidget):
     def __init__(self):
         super().__init__()
         self.weeks = ()
+        self.roles = ()
+        self.names = {}
+        self._colors = {}
         self._bars = []
         self.setMinimumHeight(125)
         self.setMouseTracking(True)
         self.setAccessibleName("每周提交趋势")
 
-    def set_weeks(self, weeks):
+    def set_weeks(self, weeks, roles=(), names=None):
         self.weeks = weeks
+        self.roles = roles
+        self.names = names or {}
         self._bars.clear()
         self.update()
 
@@ -48,12 +53,12 @@ class CommitTrend(QWidget):
         for index, (week, groups) in enumerate(self.weeks):
             x = graph.left() + (index + 0.5) * slot
             y = graph.bottom()
-            for role in ROLES:
+            for role in self.roles:
                 count = len(groups.get(role, ()))
                 if count:
                     height = count * graph.height() / scale
                     block = QRectF(x - bar_width / 2, y - height, bar_width, height)
-                    painter.fillRect(block, QColor(ROLE_COLORS[role]))
+                    painter.fillRect(block, QColor(self._colors[role]))
                     self._bars.append((block, week, role, count))
                     y -= height
             if index % label_step == 0:
@@ -61,12 +66,16 @@ class CommitTrend(QWidget):
                 painter.drawText(QRectF(x - 25, graph.bottom() + 3, 50, 17),
                                  Qt.AlignmentFlag.AlignCenter, week[5:])
 
+    def set_colors(self, colors):
+        self._colors = colors
+
     def _at(self, point):
         return next(((week, role, count) for rect, week, role, count in self._bars if rect.contains(point)), None)
 
     def mouseMoveEvent(self, event):
         bar = self._at(event.position())
-        self.setToolTip(f"{bar[0]} 当周 · {ROLE_NAMES[bar[1]]} · {bar[2]} 次提交" if bar else "")
+        caption = self.names.get(bar[1], bar[1]) if bar else ""
+        self.setToolTip(f"{bar[0]} 当周 · {caption} · {bar[2]} 次提交" if bar else "")
         self.setCursor(Qt.CursorShape.PointingHandCursor if bar else Qt.CursorShape.ArrowCursor)
 
     def mousePressEvent(self, event):
@@ -81,6 +90,8 @@ class ActivityTable(QAbstractTableModel):
         super().__init__(parent)
         self.entries = ()
         self.module = ""
+        self.names = {}
+        self.colors = {}
 
     def show_entries(self, entries, module=""):
         self.beginResetModel()
@@ -105,14 +116,14 @@ class ActivityTable(QAbstractTableModel):
         activity, author = entry.activity, entry.role
         column = index.column()
         if role == Qt.ItemDataRole.ForegroundRole and column == 1:
-            return QColor(ROLE_COLORS[author])
+            return QColor(self.colors[author])
         if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
         commit = activity.commit
         if column == 0:
             return commit.date
         if column == 1:
-            return commit.author if role == Qt.ItemDataRole.ToolTipRole else ROLE_NAMES[author]
+            return commit.author if role == Qt.ItemDataRole.ToolTipRole else self.names.get(author, author)
         if column == 2:
             return f"{commit.oid[:8]} · {commit.subject}"
         files = tuple(path for path in activity.files if not self.module or module_name(path) == self.module)
@@ -154,21 +165,10 @@ class StatisticsPage(QWidget):
         header.addWidget(self.configure)
         root.addLayout(header)
 
-        cards = QHBoxLayout()
+        self.cards_grid = QGridLayout()
+        self.cards_grid.setSpacing(8)
         self.numbers = {}
-        for role in ROLES:
-            card = QFrame()
-            card.setObjectName("statCard")
-            content = QVBoxLayout(card)
-            content.setSpacing(1)
-            content.setContentsMargins(11, 6, 11, 6)
-            content.addWidget(label(ROLE_NAMES[role], "quiet"))
-            number = label("—", "statNumber")
-            number.setStyleSheet(f"color: {ROLE_COLORS[role]};")
-            content.addWidget(number)
-            self.numbers[role] = number
-            cards.addWidget(card)
-        root.addLayout(cards)
+        root.addLayout(self.cards_grid)
 
         body = QSplitter(Qt.Orientation.Vertical)
         body.setChildrenCollapsible(False)
@@ -183,13 +183,11 @@ class StatisticsPage(QWidget):
 
         modules_panel, content = panel(margins=(7, 5, 7, 5), spacing=3)
         content.addWidget(section_title("模块改动", "folder"))
-        self.modules = QTableWidget(0, 5)
-        self.modules.setHorizontalHeaderLabels(["模块", *(ROLE_NAMES[role] for role in ROLES)])
+        self.modules = QTableWidget(0, 1)
+        self.modules.setHorizontalHeaderLabels(["模块"])
         self.modules.verticalHeader().hide()
         self.modules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.modules.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column in range(1, 5):
-            self.modules.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.modules.cellClicked.connect(self._module_selected)
         content.addWidget(self.modules, 1)
         charts.addWidget(modules_panel)
@@ -234,6 +232,33 @@ class StatisticsPage(QWidget):
                 self.branch.addItem(branch.name, branch.ref)
             self.branch.setCurrentIndex(max(0, self.branch.findData(previous)))
 
+    def _set_roles(self, roles, names, colors):
+        while self.cards_grid.count():
+            item = self.cards_grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.numbers = {}
+        for index, role in enumerate(roles):
+            card = QFrame()
+            card.setObjectName("statCard")
+            content = QVBoxLayout(card)
+            content.setSpacing(1)
+            content.setContentsMargins(11, 6, 11, 6)
+            content.addWidget(label(names.get(role, role), "quiet"))
+            number = label("—", "statNumber")
+            number.setStyleSheet(f"color: {colors[role]};")
+            content.addWidget(number)
+            self.numbers[role] = number
+            self.cards_grid.addWidget(card, index // 4, index % 4)
+        self.modules.setColumnCount(1 + len(roles))
+        self.modules.setHorizontalHeaderLabels(["模块", *(names.get(role, role) for role in roles)])
+        for column in range(1, 1 + len(roles)):
+            self.modules.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        self.details_model.names = names
+        self.details_model.colors = colors
+        self.trend.set_colors(colors)
+        self.trend.set_weeks(self.trend.weeks, roles, names)
+
     def clear(self, status):
         self.report = None
         self.status.setText(status)
@@ -244,23 +269,25 @@ class StatisticsPage(QWidget):
         self.modules.setRowCount(0)
         self._show_all()
 
-    def show_report(self, report):
+    def show_report(self, report, names, colors):
         self.report = report
+        roles = report.roles
+        self._set_roles(roles, names, colors)
         self.status.setText(f"共同改动 {report.shared_files} 个文件")
-        self.status.setToolTip("所选日期、分支范围内，双方都改动过的路径数。")
-        for role, number in self.numbers.items():
-            number.setText(str(report.totals[role]))
-        self.trend.set_weeks(report.weeks)
+        self.status.setToolTip("所选日期、分支范围内，自己和 Agent 都改动过的路径数。")
+        for role in roles:
+            self.numbers[role].setText(str(report.totals[role]))
+        self.trend.set_weeks(report.weeks, roles, names)
         self.modules.setRowCount(len(report.modules))
         peak = max((len(entries) for _, groups in report.modules for entries in groups.values()), default=1)
         for row, (folder, groups) in enumerate(report.modules):
             self.modules.setItem(row, 0, QTableWidgetItem(folder))
-            for column, role in enumerate(ROLES, 1):
+            for column, role in enumerate(roles, 1):
                 count = len(groups.get(role, ()))
                 item = QTableWidgetItem(str(count))
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if count:
-                    hue = QColor(ROLE_COLORS[role])
+                    hue = QColor(colors[role])
                     fraction = 0.18 + 0.37 * count / peak
                     item.setBackground(QColor(*(round(32 + (channel - 32) * fraction)
                                                 for channel in (hue.red(), hue.green(), hue.blue()))))
@@ -283,15 +310,17 @@ class StatisticsPage(QWidget):
 
     def _week_selected(self, week, role):
         groups = dict(self.report.weeks)[week]
-        self._show_entries(f"{week} 当周 · {ROLE_NAMES[role]}", groups.get(role, ()))
+        caption = self.details_model.names.get(role, role)
+        self._show_entries(f"{week} 当周 · {caption}", groups.get(role, ()))
 
     def _module_selected(self, row, column):
         if not self.report:
             return
         name, groups = self.report.modules[row]
         if column:
-            role = ROLES[column - 1]
-            self._show_entries(f"{name} · {ROLE_NAMES[role]}", groups.get(role, ()), name)
+            role = self.report.roles[column - 1]
+            caption = self.details_model.names.get(role, role)
+            self._show_entries(f"{name} · {caption}", groups.get(role, ()), name)
         else:
             self._show_entries(name, tuple(entry for rows in groups.values() for entry in rows), name)
 

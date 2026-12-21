@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from .button_sound import play_action_sound
-from .collaboration import ROLE_COLORS, ROLE_NAMES, ROLES, Collaborators, activity_report, email_set
+from .collaboration import Agent, Collaborators, activity_report, email_set, unique_id
 from .commit_dialog import CommitDialog
 from .files_page import FilesPage
 from .gitrepo import FileChange, GitFailure, GitTimeout, NotRepository, PushContext, Remote, Repository, Snapshot
@@ -538,15 +538,10 @@ class Workbench(QMainWindow):
         legend.setSpacing(5)
         self.role_focus = QButtonGroup(self)
         self.role_focus.setExclusive(False)
-        for index, role in enumerate(ROLES):
-            chip = button(ROLE_NAMES[role], lambda checked=False, role=role: self._focus_role(role, checked))
-            chip.setObjectName("roleChip")
-            chip.setStyleSheet(f"color: {ROLE_COLORS[role]};")
-            chip.setIcon(toolbar_icon("commit", ROLE_COLORS[role]))
-            chip.setCheckable(True)
-            chip.setToolTip(f"突出显示{ROLE_NAMES[role]}提交")
-            self.role_focus.addButton(chip, index)
-            legend.addWidget(chip)
+        self.role_chips = {}
+        self.role_chips_layout = QHBoxLayout()
+        self.role_chips_layout.setSpacing(5)
+        legend.addLayout(self.role_chips_layout)
         legend.addStretch(1)
         self.collaborator_button = button("协作者设置…", self._configure_collaborators, icon_name="user")
         legend.addWidget(self.collaborator_button)
@@ -555,6 +550,7 @@ class Workbench(QMainWindow):
         self.history = table(["图谱", "提交说明", "分支 / 标签", "协作者", "日期", "短哈希"])
         self.history_graph = GraphDelegate(self.history)
         self.history.setItemDelegateForColumn(0, self.history_graph)
+        self._rebuild_role_chips()
         header = self.history.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -1080,6 +1076,7 @@ class Workbench(QMainWindow):
             self._scan_failed = False
             self._refresh_after = 0.0
             self.collaborators = self.recent_projects.collaborators_for(self.repo.root)
+            self._rebuild_role_chips()
             self._restore_refresh_pending = False
             self._history_target = None
             self._work_diff_path = self._commit_target = self._commit_files_loaded = None
@@ -1292,9 +1289,14 @@ class Workbench(QMainWindow):
         selected = head_row = None
         roles = tuple(self.collaborators.role(commit) for commit in snapshot.history)
         if self.graph_mode.currentIndex() == 1:
-            rows, width = collaborator_graph_rows(snapshot.history, roles)
+            order = self.collaborators.role_order()
+            lanes = {role: index * 2 for index, role in enumerate(order)}
+            colors = {role: self.collaborators.role_color(role) for role in order}
+            rows, width = collaborator_graph_rows(snapshot.history, roles, lanes, colors)
         else:
             rows, width = graph_rows(snapshot.history, roles)
+        unit = 17 if width <= 9 else 12
+        self.history_graph.unit = unit
         self.history.blockSignals(True)
         self.history.clear()
         for commit, graph, role in zip(snapshot.history, rows, roles, strict=True):
@@ -1303,7 +1305,8 @@ class Workbench(QMainWindow):
             if is_head:
                 refs = ", ".join(ref.removeprefix("HEAD -> ") for ref in refs.split(", ") if ref != "HEAD")
                 refs = f"当前 HEAD · {refs}" if refs else "当前 HEAD"
-            author = f"{ROLE_NAMES[role]} · {commit.author}" if commit.author else ROLE_NAMES[role]
+            name = self.collaborators.role_name(role)
+            author = f"{name} · {commit.author}" if commit.author else name
             row = QTreeWidgetItem(["", commit.subject, refs, author, commit.date, commit.oid[:8]])
             if len(commit.parents) > 1:
                 row.setIcon(1, toolbar_icon("merge", "#abbbec"))
@@ -1314,7 +1317,7 @@ class Workbench(QMainWindow):
             row.setToolTip(3, author)
             row.setToolTip(5, commit.oid)
             row.setForeground(2, QColor("#a1c2ff" if is_head else "#82d8bc"))
-            row.setForeground(3, QColor(ROLE_COLORS[role]))
+            row.setForeground(3, QColor(self.collaborators.role_color(role)))
             if is_head:
                 head_row = row
                 font = row.font(2)
@@ -1323,7 +1326,7 @@ class Workbench(QMainWindow):
             self.history.addTopLevelItem(row)
             if previous and previous.oid == commit.oid:
                 selected = row
-        self.history.setColumnWidth(0, max(64, 17 * width + 13))
+        self.history.setColumnWidth(0, max(64, unit * width + 13))
         self.history.setCurrentItem(selected or head_row or self.history.topLevelItem(0))
         self.history.blockSignals(False)
 
@@ -1334,52 +1337,164 @@ class Workbench(QMainWindow):
 
     def _focus_role(self, role, checked):
         self.history_graph.focus_role = role if checked else ""
-        for choice in ROLES:
-            self.role_focus.button(ROLES.index(choice)).setChecked(checked and choice == role)
+        for chip_role, chip in self.role_chips.items():
+            chip.setChecked(checked and chip_role == role)
         self.history.viewport().update()
+
+    def _rebuild_role_chips(self):
+        while self.role_chips_layout.count():
+            item = self.role_chips_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                self.role_focus.removeButton(widget)
+                widget.deleteLater()
+        self.role_chips = {}
+        self.history_graph.focus_role = ""
+        for role in self.collaborators.role_order():
+            name = self.collaborators.role_name(role)
+            color = self.collaborators.role_color(role)
+            chip = button(name, lambda checked=False, role=role: self._focus_role(role, checked))
+            chip.setObjectName("roleChip")
+            chip.setStyleSheet(f"color: {color};")
+            chip.setIcon(toolbar_icon("commit", color))
+            chip.setCheckable(True)
+            chip.setToolTip(f"突出显示{name}提交")
+            self.role_focus.addButton(chip)
+            self.role_chips_layout.addWidget(chip)
+            self.role_chips[role] = chip
+
+    def _email_picker(self, field, title, choices):
+        picker = QPushButton("已用邮箱")
+        picker.setAccessibleName(f"{title}，选择已用邮箱")
+        picker.setEnabled(bool(choices))
+        menu = QMenu(picker)
+        for address in choices:
+            action = menu.addAction(address)
+            action.triggered.connect(lambda _checked=False, edit=field, value=address: edit.setText(value))
+        picker.setMenu(menu)
+        return picker
 
     def _configure_collaborators(self):
         if self.repo is None:
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("协作者设置")
-        dialog.setMinimumWidth(520)
+        dialog.setMinimumWidth(640)
+        dialog.resize(800, 470)
         layout = QVBoxLayout(dialog)
-        form = QFormLayout()
         my_choices, agent_choices = self.recent_projects.author_email_choices()
-        fields = []
-        for title, addresses, choices in (
-            ("我的作者邮箱", self.collaborators.mine, my_choices),
-            ("Agent 作者邮箱", self.collaborators.agent, agent_choices),
-        ):
-            field = QLineEdit(", ".join(sorted(addresses)))
-            field.setAccessibleName(title)
-            field.setPlaceholderText("输入作者邮箱")
-            picker = QPushButton("已用邮箱")
-            picker.setAccessibleName(f"{title}，选择已用邮箱")
-            picker.setEnabled(bool(choices))
-            menu = QMenu(picker)
-            for address in choices:
-                action = menu.addAction(address)
-                action.triggered.connect(lambda _checked=False, edit=field, value=address: edit.setText(value))
-            picker.setMenu(menu)
-            row = QHBoxLayout()
-            row.addWidget(field, 1)
-            row.addWidget(picker)
-            form.addRow(title, row)
-            fields.append(field)
-        mine, agent = fields
-        marker = QLineEdit(self.collaborators.marker)
-        marker.setPlaceholderText("提交说明中约定的固定文字，例如 [Agent]")
-        form.addRow("Agent 标记", marker)
+        mine = QLineEdit(", ".join(sorted(self.collaborators.mine)))
+        mine.setAccessibleName("我的作者邮箱")
+        mine.setPlaceholderText("输入作者邮箱")
+        mine_row = QHBoxLayout()
+        mine_row.addWidget(mine, 1)
+        mine_row.addWidget(self._email_picker(mine, "我的作者邮箱", my_choices))
+        form = QFormLayout()
+        form.addRow("我的作者邮箱", mine_row)
         layout.addLayout(form)
-        hint = label("多个邮箱用逗号分隔。共用邮箱可填入双方，有标记的提交归给 Agent，其余待归类。", "quiet")
+
+        caption = label("Agent（名称 · 作者邮箱 · 提交标记）", "sidebarSection")
+        caption.setContentsMargins(0, 8, 0, 0)
+        layout.addWidget(caption)
+        rows_box = QWidget()
+        rows_box.setObjectName("agentRows")
+        rows_box.setAccessibleName("Agent 列表")
+        rows_layout = QVBoxLayout(rows_box)
+        rows_layout.setContentsMargins(0, 0, 0, 0)
+        rows_layout.setSpacing(6)
+        rows_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(rows_box)
+        layout.addWidget(scroll, 1)
+        agent_rows = []
+        validation = label("", "quiet")
+        validation.setWordWrap(True)
+
+        def read_agents():
+            names, markers = set(), set()
+            taken = {agent.id for agent in self.collaborators.agents}
+            agents = []
+            for entry in agent_rows:
+                name = entry["name"].text().strip()
+                emails = email_set(entry["emails"].text())
+                marker = entry["marker"].text().strip()
+                if not name and not emails and not marker:
+                    continue
+                if not name:
+                    raise ValueError("请填写 Agent 名称，或删除这一行。")
+                if name.casefold() in names:
+                    raise ValueError(f"Agent 名称「{name}」已存在。")
+                if marker and marker.casefold() in markers:
+                    raise ValueError(f"提交标记「{marker}」已被其他 Agent 使用。")
+                names.add(name.casefold())
+                if marker:
+                    markers.add(marker.casefold())
+                identity = entry["agent"].id if entry["agent"] is not None else unique_id(name, taken)
+                taken.add(identity)
+                agents.append(Agent(identity, name, emails, marker))
+            return tuple(agents)
+
+        def remove_row(entry):
+            agent_rows.remove(entry)
+            rows_layout.removeWidget(entry["widget"])
+            entry["widget"].hide()
+            entry["widget"].deleteLater()
+
+        def append_row(agent=None):
+            row = QWidget()
+            line = QHBoxLayout(row)
+            line.setContentsMargins(0, 0, 0, 0)
+            line.setSpacing(5)
+            name = QLineEdit(agent.name if agent else "")
+            name.setAccessibleName("Agent 名称")
+            name.setPlaceholderText("名称，例如 ZCode")
+            emails = QLineEdit(" ".join(sorted(agent.emails)) if agent else "")
+            emails.setAccessibleName("Agent 作者邮箱")
+            emails.setPlaceholderText("作者邮箱，多个用逗号分隔")
+            marker = QLineEdit(agent.marker if agent else "")
+            marker.setAccessibleName("Agent 标记")
+            marker.setPlaceholderText("标记，例如 [ZCode]")
+            picker = self._email_picker(emails, "Agent 作者邮箱", agent_choices)
+            entry = {"widget": row, "name": name, "emails": emails, "marker": marker, "agent": agent}
+            remove = button("", lambda checked=False, entry=entry: remove_row(entry), icon_name="trash")
+            remove.setAccessibleName(f"删除 Agent {agent.name if agent else ''}".strip())
+            remove.setToolTip("从本项目移除此 Agent，保存后生效")
+            for widget, stretch in ((name, 3), (emails, 4), (marker, 3), (picker, 0), (remove, 0)):
+                line.addWidget(widget, stretch)
+            agent_rows.append(entry)
+            rows_layout.addWidget(row)
+            if agent is None:
+                scroll.ensureWidgetVisible(row)
+                name.setFocus()
+
+        for agent in self.collaborators.agents:
+            append_row(agent)
+        layout.addWidget(button("添加 Agent…", lambda checked=False: append_row(), icon_name="plus"))
+        hint = label("多个邮箱用逗号分隔。共用邮箱时，请为每个 Agent 填写不同的提交标记。"
+                     "删除 Agent 后，原提交会根据本项目剩余的配置重新归类。", "quiet")
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        layout.addWidget(dialog_buttons(dialog, "保存"))
+        layout.addWidget(validation)
+        buttons = dialog_buttons(dialog, "保存")
+        buttons.accepted.disconnect(dialog.accept)
+
+        def save():
+            try:
+                read_agents()
+            except ValueError as error:
+                validation.setText(str(error))
+            else:
+                dialog.accept()
+
+        buttons.accepted.connect(save)
+        layout.addWidget(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            profile = replace(self.collaborators, mine=email_set(mine.text()),
-                              agent=email_set(agent.text()), marker=marker.text().strip())
+            agents = read_agents()
+            profile = Collaborators(email_set(mine.text()), agents)
+            roles = profile.role_order()
+            profile = replace(profile, overrides={oid: role for oid, role in self.collaborators.overrides.items()
+                                                  if role in roles})
             self._save_collaborators(profile)
 
     def _show_commit_roles(self, position):
@@ -1388,7 +1503,8 @@ class Workbench(QMainWindow):
             return
         commit = row.data(1, DATA_ROLE)
         menu = QMenu(self)
-        actions = {menu.addAction(f"归类为{ROLE_NAMES[role]}"): role for role in ROLES}
+        actions = {menu.addAction(f"归类为{self.collaborators.role_name(role)}"): role
+                   for role in self.collaborators.role_order()}
         if commit.oid in self.collaborators.overrides:
             menu.addSeparator()
             actions[menu.addAction("清除本机归类")] = ""
@@ -1405,6 +1521,7 @@ class Workbench(QMainWindow):
     def _save_collaborators(self, profile):
         self.collaborators = profile
         saved = self.recent_projects.remember_collaborators(self.repo.root, profile)
+        self._rebuild_role_chips()
         self._set_notice("协作者设置已保存" if saved else "协作者设置保存失败", fail=not saved, success=saved)
         self._redraw_history()
         self._refresh_statistics()
@@ -1442,7 +1559,9 @@ class Workbench(QMainWindow):
                 if error is None:
                     entries, report = value
                     self._statistics_cache = source, entries
-                    self.statistics.show_report(report)
+                    order = profile.role_order()
+                    self.statistics.show_report(report, {role: profile.role_name(role) for role in order},
+                                                {role: profile.role_color(role) for role in order})
                 else:
                     self.statistics.clear(str(error))
                     self._error(error)
