@@ -22,6 +22,7 @@ from .commit_dialog import CommitDialog
 from .files_page import FilesPage
 from .gitrepo import FileChange, GitFailure, GitTimeout, NotRepository, PushContext, Remote, Repository, Snapshot
 from .icons import application_icon, file_icon, toolbar_icon
+from .motion import PageReveal
 from .recent_projects import RecentProjects, project_path_key
 from .remote_dialogs import PullDialog, PushDialog, RemoteDialog
 from .statistics_page import StatisticsPage
@@ -112,6 +113,7 @@ class Workbench(QMainWindow):
         self.setPalette(dark_palette(self.palette()))
         self.setStyleSheet(THEME)
         self._build()
+        self.reveal = PageReveal(self)
         self._enable()
 
         self.timer = QTimer(self)
@@ -353,6 +355,19 @@ class Workbench(QMainWindow):
             shortcut = QShortcut(QKeySequence(keys), self)
             shortcut.activated.connect(action)
 
+        # Blocks each page reveals in order after a switch; the first group is the one to read first.
+        self._reveals = {
+            _WORKSPACE: ((self.work_review.widget(0),), (self.sidebar_pages.widget(_WORKSPACE),),
+                         (self.work_review.widget(1),)),
+            _HISTORY: ((self.tabs.widget(_HISTORY).widget(0),), (self.sidebar_pages.widget(_HISTORY),),
+                       (self.tabs.widget(_HISTORY).widget(1),)),
+            _FILES: ((self.project_files.sidebar,), (self.project_files,)),
+            _REMOTES: ((self.tabs.widget(_REMOTES),), (self.sidebar_pages.widget(_REMOTES),)),
+            _SETTINGS: ((self.sidebar_pages.widget(_SETTINGS),), (self.auto_open.parentWidget(),),
+                        (self.identity_button.parentWidget(),), (self.collaborator_button.parentWidget(),),
+                        (self.sound_enabled.parentWidget(),)),
+        }
+
     def _open_view(self, index, *, toggle=False):
         if toggle and index == self._active_view():
             self._toggle_sidebar()
@@ -434,6 +449,12 @@ class Workbench(QMainWindow):
             self.refresh()
         elif index == _STATISTICS:
             self._refresh_statistics()
+        if index == _STATISTICS:
+            self.statistics.play_reveal()
+        elif self.data is not None:
+            groups = self._reveals.get(index)
+            if groups:
+                self.reveal.play(*groups)
         self._selection_changed()
 
     def _file_tab_changed(self, path):
@@ -1234,6 +1255,8 @@ class Workbench(QMainWindow):
             position = f"当前 HEAD {head.oid[:8]}。" if head.oid else "当前分支还没有提交。"
             self._set_restore_feedback("恢复提交已创建。" + position)
         self._seek_statistics_commit()
+        if previous is None:  # the first read of a project shows its page group by group
+            self.reveal.play(*self._reveals[_WORKSPACE])
         self._selection_changed()
         self._refresh_statistics()
 
@@ -1471,7 +1494,7 @@ class Workbench(QMainWindow):
             entry = {"widget": row, "name": name, "emails": emails, "marker": marker, "agent": agent}
             remove = button("", lambda checked=False, entry=entry: remove_row(entry), icon_name="trash")
             remove.setAccessibleName(f"删除 Agent {agent.name if agent else ''}".strip())
-            remove.setToolTip("从本项目移除此 Agent，保存后生效")
+            remove.setToolTip("从协作者名单中移除此 Agent，保存后生效")
             for widget, stretch in ((name, 3), (emails, 4), (marker, 3), (picker, 0), (remove, 0)):
                 line.addWidget(widget, stretch)
             agent_rows.append(entry)
@@ -1484,7 +1507,7 @@ class Workbench(QMainWindow):
             append_row(agent)
         layout.addWidget(button("添加 Agent…", lambda checked=False: append_row(), icon_name="plus"))
         hint = label("多个邮箱用逗号分隔。共用邮箱时，请为每个 Agent 填写不同的提交标记。"
-                     "删除 Agent 后，原提交会根据本项目剩余的配置重新归类。", "quiet")
+                     "协作者名单会保存并用于其他项目；手动归类仅保留在当前项目。", "quiet")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         layout.addWidget(validation)
@@ -1534,7 +1557,7 @@ class Workbench(QMainWindow):
         self.collaborators = profile
         saved = self.recent_projects.remember_collaborators(self.repo.root, profile)
         self._rebuild_role_chips()
-        self._set_notice("协作者设置已保存" if saved else "协作者设置保存失败", fail=not saved, success=saved)
+        self._set_notice("协作者设置已保存，其他项目也会沿用" if saved else "协作者设置保存失败", fail=not saved, success=saved)
         self._redraw_history()
         self._refresh_statistics()
 
@@ -1785,8 +1808,8 @@ class Workbench(QMainWindow):
         self.identity_button.setEnabled(bool(self.repo) and not self._busy)
         self.collaborator_button.setEnabled(bool(self.repo) and not self._busy)
         self.collaborator_scope.setText(
-            f"{self.repo.root.name} · 管理本人邮箱、Agent 名单和提交标记。"
-            if self.repo else "打开仓库后可管理该项目的协作者。"
+            f"{self.repo.root.name} · 协作者名单在本机共享保存，切换项目后继续使用；手动归类仅用于当前项目。"
+            if self.repo else "打开仓库后可管理本机共用的协作者名单。"
         )
         self.work_review.details_button.setEnabled(bool(ready and self._file()))
         self.commit_review.details_button.setEnabled(bool(

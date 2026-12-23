@@ -19,6 +19,9 @@ def _settings_key(path: str | Path) -> str:
     return hashlib.sha256(os.fsencode(project_path_key(path))).hexdigest()
 
 
+_SHARED_COLLABORATORS = "collaborators/profile"
+
+
 @dataclass(frozen=True)
 class RecentProject:
     path: Path
@@ -31,6 +34,7 @@ class RecentProjects:
         self.settings = settings
         self._projects: dict[str, RecentProject] = {}
         self._collaborators: dict[str, Collaborators] = {}
+        self._shared_collaborators: Collaborators | None = None
         self._load()
 
     @property
@@ -55,6 +59,19 @@ class RecentProjects:
                 self._projects[_settings_key(path)] = RecentProject(path, opened, remote)
         finally:
             self.settings.endGroup()
+        value = self.settings.value(_SHARED_COLLABORATORS, "", type=str)
+        if value:
+            self._shared_collaborators = replace(Collaborators.decode(value), overrides={})
+            return
+        # Profiles saved by older versions lived under each project. Promote the most
+        # recently opened saved profile so it is immediately reusable in other projects.
+        for project in self.entries:
+            value = self.settings.value(f"projects/{_settings_key(project.path)}/collaborators", "", type=str)
+            if value:
+                self._shared_collaborators = replace(Collaborators.decode(value), overrides={})
+                self.settings.setValue(_SHARED_COLLABORATORS, self._shared_collaborators.encode())
+                self.settings.sync()
+                break
 
     def _sync(self) -> bool:
         if self.settings is None:
@@ -93,12 +110,19 @@ class RecentProjects:
         if key not in self._collaborators:
             value = self.settings.value(f"projects/{key}/collaborators", "", type=str) if self.settings is not None else ""
             self._collaborators[key] = Collaborators.decode(value)
-        return self._collaborators[key]
+        project = self._collaborators[key]
+        shared = self._shared_collaborators
+        if shared is None:
+            return project
+        roles = set(shared.role_order())
+        overrides = {oid: role for oid, role in project.overrides.items() if role in roles}
+        return replace(shared, overrides=overrides)
 
     def author_email_choices(self) -> tuple[list[str], list[str]]:
         mine, agent = set(), set()
-        for project in self._projects.values():
-            profile = self.collaborators_for(project.path)
+        profiles = ([self._shared_collaborators] if self._shared_collaborators is not None
+                    else [self.collaborators_for(project.path) for project in self._projects.values()])
+        for profile in profiles:
             mine.update(profile.mine)
             for configured in profile.agents:
                 agent.update(configured.emails)
@@ -107,6 +131,8 @@ class RecentProjects:
     def remember_collaborators(self, folder: str | Path, profile: Collaborators) -> bool:
         key = _settings_key(folder)
         self._collaborators[key] = profile
+        self._shared_collaborators = replace(profile, overrides={})
         if self.settings is not None:
+            self.settings.setValue(_SHARED_COLLABORATORS, self._shared_collaborators.encode())
             self.settings.setValue(f"projects/{key}/collaborators", profile.encode())
         return self._sync()

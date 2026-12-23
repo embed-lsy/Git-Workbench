@@ -177,6 +177,61 @@ class UserFlowTests(unittest.TestCase):
         QTest.qWait(360)
         self.assertNotEqual(first, table_background(), "The remote table masks the animated background")
 
+    def test_page_switch_reveals_blocks_in_order_and_settles_without_residue(self):
+        window = self.window
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-reveal-")
+        self.addCleanup(temporary.cleanup)
+        self.repo.root = Path(temporary.name)
+        self.show_state("main", (commit("a", "base"), commit("b", "older")))
+        with patch.object(Repository, "open", return_value=self.repo):
+            window.open_repo(self.repo.root)
+            self.wait_for(lambda: window.data is not None, "load repository state")
+        self.assertTrue(window.reveal.running(), "the first read of a project reveals the workspace")
+        self.wait_for(lambda: not window.reveal.running(), "workspace reveal finished")
+
+        window._select_editor_tab(4)
+        self.assertTrue(window.reveal.running(), "switching pages reveals the new page")
+        delays = window.reveal._delays
+        self.assertEqual(delays[window.sidebar_pages.widget(4)], 0)
+        self.assertLess(delays[window.auto_open.parentWidget()], delays[window.sound_enabled.parentWidget()])
+        self.wait_for(lambda: not window.reveal.running(), "settings reveal finished")
+        self.assertFalse(any(child.graphicsEffect() for child in window.findChildren(QWidget)))
+
+        for step in range(6):
+            window._select_editor_tab(3 if step % 2 else 4)
+            QTest.qWait(30)
+        self.wait_for(lambda: not window.reveal.running(), "last reveal finished")
+        self.assertFalse(any(child.graphicsEffect() for child in window.findChildren(QWidget)),
+                         "rapid switching leaves no effect behind")
+
+        window.reveal.enabled = False
+        window._select_editor_tab(1)
+        self.assertFalse(window.reveal.running())
+        self.assertFalse(any(child.graphicsEffect() for child in window.findChildren(QWidget)))
+        window.reveal.enabled = True
+
+    def test_statistics_reveals_its_report_when_data_arrives(self):
+        window = self.window
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-reveal-")
+        self.addCleanup(temporary.cleanup)
+        self.repo.root = Path(temporary.name)
+        self.repo.commit_activity.return_value = tuple(
+            CommitActivity(commit("a", f"调整 {index}"), (f"src/mod/{index}.c",)) for index in range(3)
+        )
+        self.show_state("main", (commit("a", "调整 0"),))
+        with patch.object(Repository, "open", return_value=self.repo):
+            window.open_repo(self.repo.root)
+            self.wait_for(lambda: window.data is not None, "load repository state")
+        self.wait_for(lambda: not window.reveal.running(), "workspace reveal finished")
+
+        window._select_editor_tab(5)
+        self.wait_for(lambda: window.statistics.report is not None, "statistics report")
+        self.wait_for(lambda: window.statistics._reveal.running(), "statistics reveal started")
+        cards = tuple(number.parentWidget() for number in window.statistics.numbers.values())
+        self.assertTrue(any(card.graphicsEffect() for card in cards))
+        self.wait_for(lambda: not window.statistics._reveal.running(), "statistics reveal finished")
+        self.assertFalse(any(child.graphicsEffect() for child in window.findChildren(QWidget)))
+
     def test_recent_project_files_open_before_git_verification_and_survive_retry(self):
         temporary = tempfile.TemporaryDirectory(prefix="workbench-recent-timeout-")
         self.addCleanup(temporary.cleanup)
@@ -970,22 +1025,94 @@ class UserFlowTests(unittest.TestCase):
             self.window.open_last_project()
             open_repo.assert_not_called()
 
-    def test_collaborator_email_choices_are_reused_without_copying_project_markers(self):
+    def test_saved_collaborators_are_reused_by_another_project_and_keep_local_overrides(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-collaborators-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        settings_path = str(root / "preferences.ini")
+        profile = Collaborators(
+            frozenset({"me@example.test"}),
+            (Agent("zcode", "ZCode", email_set("old-agent@example.test"), "[ZCode]"),),
+            {"a" * 40: "mine"},
+        )
+        saved = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
+        saved.remember(root / "alpha")
+        self.assertTrue(saved.remember_collaborators(root / "alpha", profile))
+
+        beta = saved.collaborators_for(root / "beta")
+        self.assertEqual(beta.mine, profile.mine)
+        self.assertEqual(beta.agents, profile.agents)
+        self.assertEqual(beta.overrides, {})
+        updated = replace(
+            profile,
+            mine=frozenset({"me@example.test", "alias@example.test"}),
+            agents=(replace(profile.agents[0], emails=email_set("agent@example.test"), marker="[ZCode v2]"),),
+            overrides={"b" * 40: "agent:zcode"},
+        )
+        self.assertTrue(saved.remember_collaborators(root / "beta", updated))
+
+        alpha = saved.collaborators_for(root / "alpha")
+        self.assertEqual(alpha.mine, updated.mine)
+        self.assertEqual(alpha.agents, updated.agents)
+        self.assertEqual(alpha.overrides, profile.overrides)
+        reopened = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.assertEqual(reopened.collaborators_for(root / "alpha"), alpha)
+        self.assertEqual(reopened.collaborators_for(root / "beta"), updated)
+        self.assertEqual(reopened.collaborators_for(root / "gamma").mine, updated.mine)
+        self.assertEqual(reopened.author_email_choices(),
+                         (["alias@example.test", "me@example.test"], ["agent@example.test"]))
+
+    def test_legacy_per_project_profiles_migrate_to_the_most_recent_project(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-collaborators-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        settings_path = str(root / "preferences.ini")
+        settings = QSettings(settings_path, QSettings.Format.IniFormat)
+        saved = RecentProjects(settings)
+        older, recent = root / "older-board", root / "recent-board"
+        legacy = Collaborators(
+            frozenset({"me@example.test"}),
+            (Agent("zcode", "ZCode", email_set("agent@example.test"), "[old]"),),
+            {"a" * 40: "mine"},
+        )
+        current = replace(legacy, agents=(replace(legacy.agents[0], marker="[recent]"),),
+                          overrides={"b" * 40: "agent:zcode"})
+        saved.remember(older)
+        saved.remember_collaborators(older, legacy)
+        settings.remove("collaborators/profile")
+        saved.remember(recent)
+        saved.remember_collaborators(recent, current)
+        settings.remove("collaborators/profile")
+        settings.sync()
+
+        reopened = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
+        shared = reopened.collaborators_for(root / "new-board")
+        self.assertEqual((shared.mine, shared.agents), (current.mine, current.agents))
+        self.assertEqual(shared.overrides, {})
+        self.assertEqual(reopened.collaborators_for(older).overrides, legacy.overrides)
+        self.assertEqual(reopened.collaborators_for(recent).overrides, current.overrides)
+        self.assertTrue(QSettings(settings_path, QSettings.Format.IniFormat).value(
+            "collaborators/profile", "", type=str))
+
+    def test_collaborator_dialog_uses_shared_profile_and_keeps_project_overrides(self):
         temporary = tempfile.TemporaryDirectory(prefix="workbench-collaborators-")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         settings_path = str(root / "preferences.ini")
         saved = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
-        original = Collaborators(frozenset({"me@example.test", "lab@example.test"}),
-                                 (Agent("legacy", "Agent", frozenset({"agent@example.test"}), "[old project]"),),
-                                 {"a" * 40: "mine"})
+        defaults = Collaborators.decode("").agents
+        original = Collaborators(
+            frozenset({"me@example.test", "lab@example.test"}),
+            (replace(defaults[0], emails=email_set("agent@example.test"), marker="[old project]"),
+             *defaults[1:]),
+            {"a" * 40: "mine"},
+        )
+        latest = replace(original, agents=(replace(original.agents[0], marker="[other project]"),
+                                          *original.agents[1:]), overrides={"b" * 40: "mine"})
         saved.remember(root / "old-board")
         saved.remember_collaborators(root / "old-board", original)
         saved.remember(root / "another-board")
-        saved.remember_collaborators(
-            root / "another-board",
-            replace(original, agents=(replace(original.agents[0], marker="[other project]"),)),
-        )
+        saved.remember_collaborators(root / "another-board", latest)
 
         self.close_window()
         self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
@@ -1006,8 +1133,9 @@ class UserFlowTests(unittest.TestCase):
             self.assertEqual([action.text() for action in my_picker.menu().actions()],
                              ["lab@example.test", "me@example.test"])
             self.assertEqual([action.text() for action in agent_picker.menu().actions()], ["agent@example.test"])
+            self.assertEqual(mine.text(), "lab@example.test, me@example.test")
             self.assertEqual(name.text(), "ChatGPT")
-            self.assertEqual((emails.text(), marker.text()), ("", ""))
+            self.assertEqual((emails.text(), marker.text()), ("agent@example.test", "[other project]"))
             my_picker.menu().actions()[1].trigger()
             self.assertEqual(mine.text(), "me@example.test")
             mine.setText(mine.text() + ", alias@example.test")
@@ -1044,7 +1172,6 @@ class UserFlowTests(unittest.TestCase):
         with patch.object(QDialog, "exec", new=choose_emails):
             self.window.collaborator_button.click()
         reopened = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
-        self.assertEqual(reopened.collaborators_for(root / "old-board"), original)
         profile = reopened.collaborators_for(self.repo.root)
         self.assertEqual(profile.mine, frozenset({"me@example.test", "alias@example.test"}))
         self.assertEqual([agent.id for agent in profile.agents], ["chatgpt", "deepseek", "zcode", "firmware-bot"])
@@ -1053,6 +1180,12 @@ class UserFlowTests(unittest.TestCase):
                          ("ChatGPT", frozenset({"agent@example.test"}), "[new project]"))
         self.assertEqual([agent.emails for agent in profile.agents[1:3]], [frozenset()] * 2)
         self.assertEqual(profile.agents[-1].marker, "[Firmware Bot]")
+        old_profile = reopened.collaborators_for(root / "old-board")
+        self.assertEqual((old_profile.mine, old_profile.agents), (profile.mine, profile.agents))
+        self.assertEqual(old_profile.overrides, {"a" * 40: "mine"})
+        other_profile = reopened.collaborators_for(root / "another-board")
+        self.assertEqual((other_profile.mine, other_profile.agents), (profile.mine, profile.agents))
+        self.assertEqual(other_profile.overrides, {"b" * 40: "mine"})
         self.assertIn("alias@example.test", reopened.author_email_choices()[0])
 
     def test_remote_name_dropdown_shows_saved_address_and_allows_new_name(self):

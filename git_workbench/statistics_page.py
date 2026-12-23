@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
 )
 
 from .collaboration import module_name
+from .motion import PageReveal
 from .widgets import button, label, panel, section_title
 
 
@@ -139,6 +140,7 @@ class StatisticsPage(QWidget):
     def __init__(self):
         super().__init__()
         self.report = None
+        self._reveal = PageReveal(self)
         self.sidebar = QWidget()
         filters = QFormLayout(self.sidebar)
         filters.setContentsMargins(12, 5, 12, 10)
@@ -268,6 +270,7 @@ class StatisticsPage(QWidget):
             content.addWidget(number)
             self.numbers[role] = number
             self.cards_grid.addWidget(card, index // 4, index % 4)
+            card.show()  # fresh cards must be on show with their layout at once for the reveal to include them
         self.details_model.names = names
         self.details_model.colors = colors
 
@@ -304,6 +307,14 @@ class StatisticsPage(QWidget):
         self.modules.clear()
         self._show_all()
 
+    def play_reveal(self):
+        """Reveals the report group by group; nothing moves while the page has no report."""
+        if self.report is None:
+            return
+        cards = tuple(number.parentWidget() for number in self.numbers.values())
+        self._reveal.play((self.sidebar, *cards), (self.trend.parentWidget().parentWidget(),),
+                          (self.modules.parentWidget(),))
+
     def show_report(self, report, names, colors):
         self.report = report
         roles = report.roles
@@ -319,6 +330,7 @@ class StatisticsPage(QWidget):
             self.modules.addItem(folder)
             self.modules.item(row).setToolTip(folder)
         self._show_all()
+        self.play_reveal()
 
     def _show_entries(self, title, entries, module=""):
         if not module:
