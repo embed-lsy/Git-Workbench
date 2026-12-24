@@ -32,7 +32,7 @@ python -m git_workbench "path/to/repository"
 python -m unittest discover -s tests -v
 ```
 
-当前测试基线为 59 项。Git 操作用例在系统临时目录创建独立仓库，界面用例使用测试数据和临时配置。真实仓库验证应使用专门的测试仓库，不要指向正在工作的项目。
+当前测试基线为 66 项。Git 操作用例在系统临时目录创建独立仓库，界面用例使用测试数据和临时配置。真实仓库验证应使用专门的测试仓库，不要指向正在工作的项目。
 
 测试文件按职责划分如下。
 
@@ -44,6 +44,7 @@ python -m unittest discover -s tests -v
 | `tests/test_activity.py` | 协作者归类、提交统计、周范围与模块聚合 |
 | `tests/test_ui.py` | 主窗口流程、设置、页面布局和交互 |
 | `tests/test_boot.py` | 开机动画状态和偏好判断 |
+| `tests/test_collaboration_upgrade.py` | 结构化身份、正式邮箱迁移、文件登记、worktree 和自动归属提交 |
 
 ## 分支协作
 
@@ -83,7 +84,7 @@ python -m unittest discover -s tests -v
 .\build-desktop.ps1
 ```
 
-发行文件位于 `dist/GitWorkbench`，编译记录和图标文件位于 `build/desktop`。
+发行文件位于 `dist/GitWorkbench`，其中同时包含窗口程序 `GitWorkbench.exe` 和控制台程序 `git-workbench.exe`。编译记录分别位于 `build/desktop` 和 `build/cli`。安装或更新发行包后，应同步桌面快捷方式到新的 `GitWorkbench.exe`。
 
 构建带独立 Git 运行库的桌面包时，传入已解包的 Git for Windows 目录。
 

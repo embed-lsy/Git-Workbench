@@ -448,9 +448,10 @@ class UserFlowTests(unittest.TestCase):
             self.window.open_repo(self.repo.root)
             self.wait_for(lambda: self.window.data is not None, "open firmware project")
         self.window._save_collaborators(Collaborators(
-            frozenset({"shared@example.test"}),
-            (Agent("chatgpt", "ChatGPT", email_set("shared@example.test"), "[ChatGPT]"),
-             Agent("zcode", "ZCode", email_set("shared@example.test, agent-alt@example.test"), "[Agent]")),
+            frozenset({"user@example.test"}),
+            (Agent("chatgpt", "ChatGPT", email_set("chatgpt@example.test"), "[ChatGPT]"),
+             Agent("zcode", "ZCode", email_set("zcode@example.test, agent-alt@example.test"), "[Agent]",
+                   primary_email="zcode@example.test")),
         ))
         self.window.files.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
         self.window.message.setPlainText("Review driver module")
@@ -477,7 +478,7 @@ class UserFlowTests(unittest.TestCase):
         def check_optional_marker(dialog):
             dialog.agent.click()
             dialog.agent_picker.setCurrentIndex(dialog.agent_picker.findData("zcode"))
-            dialog.agent_email.setCurrentIndex(dialog.agent_email.findText("shared@example.test"))
+            dialog.agent_email.setCurrentIndex(dialog.agent_email.findText("zcode@example.test"))
             dialog.confirm.click()
             confirmation.append((dialog.result(), dialog.detail.text()))
             return QDialog.DialogCode.Rejected
@@ -486,7 +487,7 @@ class UserFlowTests(unittest.TestCase):
             self.window.commit_button.click()
         self.assertEqual(len(confirmation), 1)
         self.assertEqual(confirmation[0][0], QDialog.DialogCode.Accepted)
-        self.assertIn("共用", confirmation[0][1])
+        self.assertIn("结构化标记", confirmation[0][1])
         self.repo.commit_selected.assert_not_called()
         self.window._save_collaborators(marked_profile)
 
@@ -502,16 +503,13 @@ class UserFlowTests(unittest.TestCase):
             dialog.agent_picker.setCurrentIndex(dialog.agent_picker.findData("zcode"))
             self.assertEqual(dialog.agent_picker.currentText(), "ZCode")
             self.assertEqual(dialog.agent_name.text(), "ZCode")
-            self.assertEqual(dialog.agent_email.count(), 2)
-            dialog.agent_email.setCurrentIndex(-1)
-            self.assertFalse(dialog.confirm.isEnabled())
-            dialog.agent_email.setCurrentIndex(1)
-            dialog.agent_name.setText("Firmware Agent")
+            self.assertEqual(dialog.agent_email.count(), 1)
+            self.assertEqual(dialog.agent_email.currentText(), "zcode@example.test")
             self.assertTrue(dialog.confirm.isEnabled())
             return QDialog.DialogCode.Accepted
 
-        revised = replace(commit("b", "Review driver module", base), author="Firmware Agent",
-                          email="shared@example.test", message="Review driver module\n\n[Agent]")
+        revised = replace(commit("b", "Review driver module", base), author="ZCode",
+                          email="zcode@example.test", message="Review driver module\n\nAgent: zcode")
 
         def save_checked(*_, **_options):
             self.show_state("main", (revised, base))
@@ -522,7 +520,7 @@ class UserFlowTests(unittest.TestCase):
             self.window.commit_button.click()
         self.wait_for(lambda: self.window.data.history[0] == revised, "refresh reviewed Agent commit")
         self.repo.commit_selected.assert_called_once_with((path,), revised.message, head,
-                                                         author=CommitAuthor("Firmware Agent", "shared@example.test"))
+                                                         author=CommitAuthor("ZCode", "zcode@example.test"))
         self.assertEqual(self.window.collaborators.role(revised), "agent:zcode")
 
     def test_action_sound_plays_at_configured_volume_and_settings_survive_restart(self):
@@ -1143,7 +1141,8 @@ class UserFlowTests(unittest.TestCase):
         self.assertEqual(reopened.collaborators_for(root / "beta"), updated)
         self.assertEqual(reopened.collaborators_for(root / "gamma").mine, updated.mine)
         self.assertEqual(reopened.author_email_choices(),
-                         (["alias@example.test", "me@example.test"], ["agent@example.test"]))
+                         (["alias@example.test", "me@example.test"],
+                          ["agent@example.test", "old-agent@example.test"]))
 
     def test_legacy_per_project_profiles_migrate_to_the_most_recent_project(self):
         temporary = tempfile.TemporaryDirectory(prefix="workbench-collaborators-")

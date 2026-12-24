@@ -14,6 +14,11 @@ FIXED_ROLES = ("mine", "other", "unknown")
 FIXED_ROLE_NAMES = {"mine": "我的", "other": "其他", "unknown": "待归类"}
 FIXED_ROLE_COLORS = {"mine": "#63adff", "other": "#96b0b0", "unknown": "#a0a0a0"}
 AGENT_ROLE_COLORS = ("#c29bf2", "#4dd4ba", "#efbf6d", "#ee8b9e", "#6dcfed", "#b4ce84", "#b695f3")
+AGENT_TRAILER_RE = re.compile(r"(?im)^Agent:\s*([^\r\n]+?)\s*$")
+
+
+class AgentTrailerConflict(ValueError):
+    pass
 
 
 def email_set(addresses: str) -> frozenset[str]:
@@ -47,19 +52,71 @@ def default_agents() -> tuple[Agent, ...]:
     return tuple(agents)
 
 
+def agent_trailers(message: str) -> tuple[str, ...]:
+    """Return distinct structured Agent trailer values in source order."""
+    values: list[str] = []
+    seen: set[str] = set()
+    for match in AGENT_TRAILER_RE.finditer(message or ""):
+        value = match.group(1).strip()
+        key = value.casefold()
+        if value and key not in seen:
+            seen.add(key)
+            values.append(value)
+    return tuple(values)
+
+
+def append_agent_trailer(message: str, agent_id: str) -> str:
+    """Append one Agent trailer, rejecting an existing conflicting declaration."""
+    agent_id = agent_id.strip()
+    if not agent_id or any(char in agent_id for char in "\r\n<>"):
+        raise ValueError("Agent ID 无效。")
+    existing = agent_trailers(message)
+    if existing:
+        if {value.casefold() for value in existing} != {agent_id.casefold()}:
+            raise AgentTrailerConflict("提交说明中已经包含其他或冲突的 Agent 标记。")
+        return message
+    body = (message or "").rstrip()
+    return f"{body}\n\nAgent: {agent_id}" if body else f"Agent: {agent_id}"
+
+
 @dataclass(frozen=True)
 class Agent:
     id: str
     name: str
     emails: frozenset[str] = frozenset()
     marker: str = ""
+    primary_email: str = ""
 
     def __post_init__(self):
         addresses = self.emails if isinstance(self.emails, str) else " ".join(self.emails)
+        addresses = email_set(addresses)
+        primary = next(iter(email_set(self.primary_email)), "")
+        if primary:
+            addresses = addresses | {primary}
+        elif len(addresses) == 1:
+            primary = next(iter(addresses))
         object.__setattr__(self, "id", self.id.strip())
         object.__setattr__(self, "name", self.name.strip() or "Agent")
-        object.__setattr__(self, "emails", email_set(addresses))
+        object.__setattr__(self, "emails", addresses)
         object.__setattr__(self, "marker", self.marker.strip())
+        object.__setattr__(self, "primary_email", primary)
+
+    @property
+    def email(self) -> str:
+        return self.primary_email
+
+    @property
+    def aliases(self) -> frozenset[str]:
+        return self.emails - ({self.primary_email} if self.primary_email else set())
+
+    @property
+    def needs_email_choice(self) -> bool:
+        return bool(self.emails) and not self.primary_email
+
+    def with_primary_email(self, email: str) -> Agent:
+        chosen = next(iter(email_set(email)), "")
+        addresses = self.emails | ({chosen} if chosen else set())
+        return replace(self, emails=addresses, primary_email=chosen)
 
 
 @dataclass(frozen=True)
@@ -97,6 +154,13 @@ class Collaborators:
             if role in FIXED_ROLES or self.agent_for(role) is not None:
                 return role
         message = (commit.message or commit.subject).strip().casefold()
+        trailers = agent_trailers(commit.message or commit.subject)
+        if trailers:
+            wanted = {value.casefold() for value in trailers}
+            if len(wanted) != 1:
+                return "unknown"
+            matches = tuple(agent for agent in self.agents if agent.id.casefold() in wanted)
+            return agent_key(matches[0].id) if len(matches) == 1 else "unknown"
         marked = tuple(agent for agent in self.agents if agent.marker and agent.marker.casefold() in message)
         if len(marked) == 1:
             return agent_key(marked[0].id)
@@ -120,7 +184,8 @@ class Collaborators:
     def encode(self) -> str:
         return json.dumps({
             "mine": sorted(self.mine),
-            "agents": [{"id": agent.id, "name": agent.name, "emails": sorted(agent.emails), "marker": agent.marker}
+            "agents": [{"id": agent.id, "name": agent.name, "email": agent.primary_email,
+                        "aliases": sorted(agent.aliases), "marker": agent.marker}
                        for agent in self.agents],
             "overrides": self.overrides,
         }, ensure_ascii=False)
@@ -139,7 +204,12 @@ class Collaborators:
             agents, taken = [], set()
             try:
                 for item in data["agents"]:
-                    agent = Agent(item["id"], item["name"], item["emails"], item["marker"])
+                    if "email" in item or "aliases" in item:
+                        addresses = email_set(" ".join(item.get("aliases", ())) + " " + item.get("email", ""))
+                        agent = Agent(item["id"], item["name"], addresses, item.get("marker", ""),
+                                      primary_email=item.get("email", ""))
+                    else:
+                        agent = Agent(item["id"], item["name"], item["emails"], item["marker"])
                     agent = replace(agent, id=unique_id(agent.id or agent.name, taken))
                     taken.add(agent.id)
                     agents.append(agent)

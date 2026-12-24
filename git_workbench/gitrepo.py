@@ -777,6 +777,26 @@ class Repository:
             write=True, purpose="无法提交选中的文件。",
         )
 
+    def staged_changes(self) -> tuple[FileChange, ...]:
+        state = self._normal(self.state().head, attached=True)
+        return tuple(change for change in state.changes if change.staged != ".")
+
+    def commit_staged(self, message: str, *, author: CommitAuthor | None = None) -> GitResult:
+        if not message.strip():
+            raise GitFailure("请填写提交说明。")
+        staged = self.staged_changes()
+        if not staged:
+            raise GitFailure("没有已暂存的文件。请先用 git add 暂存要提交的文件。")
+        author_args = ()
+        if author is not None:
+            author = CommitAuthor(author.name.strip(), author.email.strip())
+            if not author.is_valid():
+                raise GitFailure("请选择有效的 Agent 姓名和正式邮箱。")
+            author_args = (f"--author={author.name} <{author.email}>",)
+        self._verify_identity(use_default_author=author is None)
+        return self._git("commit", *author_args, "-m", message.strip(), write=True,
+                         purpose="无法提交已暂存的文件。")
+
     def create_branch(self, name: str, switch: bool, expected: Head) -> GitResult:
         self._normal(expected)
         if not expected.oid:

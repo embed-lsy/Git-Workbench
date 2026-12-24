@@ -18,18 +18,26 @@ from PySide6.QtWidgets import (
 
 from .boot import BOOT_SETTING, boot_animation_enabled
 from .button_sound import play_action_sound
+from .claims import ClaimStore
 from .collaboration import Agent, Collaborators, activity_report, email_set, unique_id
+from .committing import clear_committed_claims, commit_context
 from .commit_dialog import CommitDialog
 from .files_page import FilesPage
 from .gitrepo import FileChange, GitFailure, GitTimeout, NotRepository, PushContext, Remote, Repository, Snapshot
 from .icons import application_icon, file_icon, toolbar_icon
+from .local_state import path_key
 from .motion import PageReveal
 from .recent_projects import RecentProjects, project_path_key
 from .remote_dialogs import PullDialog, PushDialog, RemoteDialog
 from .statistics_page import StatisticsPage
+from .task_panel import TaskPanel
 from .widgets import (
     DATA_ROLE, THEME, DiffView, FileReview, GraphDelegate, ProjectPicker, Task, WaveBackground,
     button, collaborator_graph_rows, dark_palette, dialog_buttons, graph_rows, icon_label, label, panel, section_title,
+)
+from .worktrees import (
+    TaskSnapshot, assign_worktree, cleanup_worktree, create_worktree, list_raw_worktrees,
+    metadata_map, primary_root, remove_agent_assignments, sync_identities, task_snapshots,
 )
 
 
@@ -106,6 +114,10 @@ class Workbench(QMainWindow):
         self._sound_pool = QThreadPool(self)
         self._sound_pool.setMaxThreadCount(1)
         self._sound_generation = 0
+        self._task_snapshots: tuple[TaskSnapshot, ...] = ()
+        self._tasks_loading = False
+        self._task_pool = QThreadPool(self)
+        self._task_pool.setMaxThreadCount(1)
 
         self.setWindowTitle("Git 工作台")
         self.setWindowIcon(application_icon())
@@ -121,6 +133,10 @@ class Workbench(QMainWindow):
         self.timer.setInterval(1500)
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
+        self.task_timer = QTimer(self)
+        self.task_timer.setInterval(5000)
+        self.task_timer.timeout.connect(self._refresh_tasks)
+        self.task_timer.start()
 
     def _build(self):
         self.backdrop = WaveBackground()
@@ -240,6 +256,11 @@ class Workbench(QMainWindow):
         for control in (self.resolve_button, self.finish_button, self.abort_button):
             operation.addWidget(control)
         body.addWidget(self.operation_box)
+        self.task_notice = label()
+        self.task_notice.setObjectName("taskNotice")
+        self.task_notice.setWordWrap(True)
+        self.task_notice.hide()
+        body.addWidget(self.task_notice)
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("editors")
@@ -486,6 +507,14 @@ class Workbench(QMainWindow):
         self.commit_hint.setWordWrap(True)
         commit.addWidget(self.commit_hint)
         layout.addLayout(commit)
+
+        self.task_panel = TaskPanel()
+        self.task_panel.open_requested.connect(self._open_task_path)
+        self.task_panel.new_requested.connect(self._new_worktree)
+        self.task_panel.assign_requested.connect(self._assign_worktree)
+        self.task_panel.cleanup_requested.connect(self._cleanup_worktree)
+        self.task_panel.clear_claims_requested.connect(self._clear_claims)
+        layout.addWidget(self.task_panel)
 
         row = QHBoxLayout()
         row.setContentsMargins(12, 3, 7, 4)
@@ -981,6 +1010,7 @@ class Workbench(QMainWindow):
                     failed(error)
             self._enable()
             self.refresh()
+            QTimer.singleShot(0, self._refresh_tasks)
 
         self._submit(work, done, priority=1, pool=pool)
 
@@ -1120,6 +1150,8 @@ class Workbench(QMainWindow):
             self._scan_failed = False
             self._refresh_after = 0.0
             self.collaborators = self.recent_projects.collaborators_for(self.repo.root)
+            self._task_snapshots = ()
+            self.task_panel.set_tasks((), self.collaborators, self.repo.root)
             self._rebuild_role_chips()
             self._restore_refresh_pending = False
             self._history_target = None
@@ -1160,8 +1192,69 @@ class Workbench(QMainWindow):
             if not saved:
                 message += " · 最近项目保存失败"
             self._set_notice(message, fail=not saved, success=saved)
+            QTimer.singleShot(0, self._refresh_tasks)
 
         self._action(heading, get_repo, done, failed=failed, pool=self._open_pool)
+
+    def _refresh_tasks(self):
+        if self.repo is None or self._tasks_loading or self._busy:
+            return
+        repo, profile, epoch = self.repo, self.collaborators, self._epoch
+        self._tasks_loading = True
+
+        def work():
+            if not Path(repo.root).is_dir():
+                return (), ()
+            try:
+                primary = Repository.open(primary_root(repo))
+                pending, invalidated = ClaimStore(primary, profile).pending_state()
+                snapshots = task_snapshots(repo, profile, {path_key(primary.root): pending})
+            except GitFailure:
+                return (), ()
+            return snapshots, invalidated
+
+        def done(result, error):
+            self._tasks_loading = False
+            if error is not None or repo is not self.repo or epoch != self._epoch:
+                return
+            snapshots, invalidated = result
+            self._task_snapshots = snapshots
+            self._apply_current_task_state()
+            if invalidated:
+                self._set_notice("部分文件登记已自动失效：" + "；".join(invalidated), fail=True)
+
+        self._submit(work, done, pool=self._task_pool)
+
+    def _apply_current_task_state(self):
+        if self.repo is None or self.data is None:
+            return
+        work = self.data.work
+        key = path_key(self.repo.root)
+        snapshots = []
+        current = None
+        for snapshot in self._task_snapshots:
+            if snapshot.key == key:
+                snapshot = replace(
+                    snapshot, head=work.head.oid, branch=work.head.branch or snapshot.branch,
+                    changed=len(work.changes), clean=not work.changes,
+                    unresolved=any(change.conflicted for change in work.changes) or bool(work.operation),
+                    conflict=snapshot.conflict or any(change.conflicted for change in work.changes),
+                )
+                current = snapshot
+            snapshots.append(snapshot)
+        self.task_panel.set_tasks(tuple(snapshots), self.collaborators, self.repo.root)
+        if current is not None and current.conflict:
+            if current.unresolved:
+                text = "当前工作区存在 Git 冲突。请先解决冲突再继续操作。"
+            else:
+                paths = "、".join(current.conflict_paths[:3])
+                others = "、".join(current.conflict_with[:3])
+                text = f"其他任务修改了相同路径：{paths}。涉及 {others}。"
+            self.task_notice.setText(text)
+            self.task_notice.setStyleSheet("padding: 5px 10px; color: #f48771; background: #3a2020;")
+            self.task_notice.show()
+        else:
+            self.task_notice.hide()
 
     def _refresh_now(self):
         self._refresh_after = 0.0
@@ -1172,6 +1265,7 @@ class Workbench(QMainWindow):
         self._refresh_statistics()
         self._refresh_remotes()
         self.refresh()
+        self._refresh_tasks()
 
     def refresh(self):
         if self._polling or self._busy or monotonic() < self._refresh_after:
@@ -1270,6 +1364,7 @@ class Workbench(QMainWindow):
             self.reveal.play(*self._reveals[_WORKSPACE])
         self._selection_changed()
         self._refresh_statistics()
+        self._apply_current_task_state()
 
     def _fill_files(self, snapshot):
         current = self._file()
@@ -1439,7 +1534,7 @@ class Workbench(QMainWindow):
         form.addRow("我的作者邮箱", mine_row)
         layout.addLayout(form)
 
-        caption = label("Agent（名称 · 作者邮箱 · 提交标记）", "sidebarSection")
+        caption = label("Agent（名称 · 正式邮箱 · 历史标记）", "sidebarSection")
         caption.setContentsMargins(0, 8, 0, 0)
         layout.addWidget(caption)
         rows_box = QWidget()
@@ -1458,27 +1553,35 @@ class Workbench(QMainWindow):
         validation.setWordWrap(True)
 
         def read_agents():
-            names, markers = set(), set()
+            names, markers, official_emails = set(), set(), set()
             taken = {agent.id for agent in self.collaborators.agents}
             agents = []
             for entry in agent_rows:
                 name = entry["name"].text().strip()
-                emails = email_set(entry["emails"].text())
+                official = email_set(entry["emails"].text())
                 marker = entry["marker"].text().strip()
-                if not name and not emails and not marker:
+                if not name and not official and not marker:
                     continue
                 if not name:
                     raise ValueError("请填写 Agent 名称，或删除这一行。")
                 if name.casefold() in names:
                     raise ValueError(f"Agent 名称「{name}」已存在。")
+                if len(official) > 1:
+                    raise ValueError(f"Agent「{name}」只能保留一个正式邮箱，其余旧邮箱会自动作为历史识别信息。")
+                email = next(iter(official), "")
+                if email and email in official_emails:
+                    raise ValueError(f"正式邮箱「{email}」已经被其他 Agent 使用。")
                 if marker and marker.casefold() in markers:
                     raise ValueError(f"提交标记「{marker}」已被其他 Agent 使用。")
                 names.add(name.casefold())
+                if email:
+                    official_emails.add(email)
                 if marker:
                     markers.add(marker.casefold())
                 identity = entry["agent"].id if entry["agent"] is not None else unique_id(name, taken)
                 taken.add(identity)
-                agents.append(Agent(identity, name, emails, marker))
+                addresses = set(entry["aliases"]) | official
+                agents.append(Agent(identity, name, addresses, marker, primary_email=email))
             return tuple(agents)
 
         def remove_row(entry):
@@ -1495,14 +1598,17 @@ class Workbench(QMainWindow):
             name = QLineEdit(agent.name if agent else "")
             name.setAccessibleName("Agent 名称")
             name.setPlaceholderText("名称，例如 ZCode")
-            emails = QLineEdit(" ".join(sorted(agent.emails)) if agent else "")
-            emails.setAccessibleName("Agent 作者邮箱")
-            emails.setPlaceholderText("作者邮箱，多个用逗号分隔")
+            initial_email = (agent.primary_email if agent and agent.primary_email
+                             else " ".join(sorted(agent.emails)) if agent else "")
+            emails = QLineEdit(initial_email)
+            emails.setAccessibleName("Agent 正式邮箱")
+            emails.setPlaceholderText("唯一正式邮箱")
             marker = QLineEdit(agent.marker if agent else "")
             marker.setAccessibleName("Agent 标记")
             marker.setPlaceholderText("标记，例如 [ZCode]")
             picker = self._email_picker(emails, "Agent 作者邮箱", agent_choices)
-            entry = {"widget": row, "name": name, "emails": emails, "marker": marker, "agent": agent}
+            entry = {"widget": row, "name": name, "emails": emails, "marker": marker, "agent": agent,
+                     "aliases": set(agent.aliases) if agent else set()}
             remove = button("", lambda checked=False, entry=entry: remove_row(entry), icon_name="trash")
             remove.setAccessibleName(f"删除 Agent {agent.name if agent else ''}".strip())
             remove.setToolTip("从协作者名单中移除此 Agent，保存后生效")
@@ -1517,8 +1623,8 @@ class Workbench(QMainWindow):
         for agent in self.collaborators.agents:
             append_row(agent)
         layout.addWidget(button("添加 Agent…", lambda checked=False: append_row(), icon_name="plus"))
-        hint = label("多个邮箱用逗号分隔。共用邮箱时，请为每个 Agent 填写不同的提交标记。"
-                     "协作者名单会保存并用于其他项目；手动归类仅保留在当前项目。", "quiet")
+        hint = label("每个 Agent 只填写一个正式邮箱。旧配置中的其他邮箱会继续用于识别历史提交。"
+                     "新提交统一写入结构化 Agent 标记。协作者名单会在本机共享。", "quiet")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         layout.addWidget(validation)
@@ -1564,13 +1670,42 @@ class Workbench(QMainWindow):
                 overrides.pop(commit.oid, None)
             self._save_collaborators(replace(self.collaborators, overrides=overrides))
 
-    def _save_collaborators(self, profile):
+    def _save_collaborators(self, profile, *, force: bool = False):
+        removed = ({agent.id for agent in self.collaborators.agents}
+                   - {agent.id for agent in profile.agents})
+        if removed and self.repo is not None:
+            assigned = {item.agent_id for item in metadata_map(self.repo).values() if item.agent_id}
+            claims = ClaimStore(self.repo, self.collaborators)
+            busy = sorted(agent_id for agent_id in removed
+                          if agent_id in assigned or claims.has_for_agent(agent_id))
+            if busy:
+                if not force:
+                    names = "、".join(agent_id for agent_id in busy)
+                    if not self._confirm(
+                        "Agent 仍在使用",
+                        f"{names} 还有 worktree 或待提交登记。\n强制删除会解除这些 worktree 的归属，"
+                        "恢复默认 Git 身份，并作废待提交登记。",
+                        "强制删除",
+                    ):
+                        return False
+                    force = True
+                if force:
+                    for agent_id in busy:
+                        remove_agent_assignments(self.repo, agent_id)
+                        claims.remove_agent(agent_id)
+        if self.repo is not None:
+            try:
+                sync_identities(self.repo, profile)
+            except GitFailure as error:
+                self._set_notice(str(error), fail=True)
+                return False
         self.collaborators = profile
         saved = self.recent_projects.remember_collaborators(self.repo.root, profile)
         self._rebuild_role_chips()
         self._set_notice("协作者设置已保存，其他项目也会沿用" if saved else "协作者设置保存失败", fail=not saved, success=saved)
         self._redraw_history()
         self._refresh_statistics()
+        return saved
 
     def _statistics_request(self):
         if self._active_view() != _STATISTICS or self.data is None or self.repo is None:
@@ -1880,13 +2015,177 @@ class Workbench(QMainWindow):
     def _commit(self):
         repo, head = self.repo, self.data.work.head
         paths = tuple(sorted(self.checked))
-        dialog = CommitDialog(self, head.branch, len(paths), self.message.toPlainText(), self.collaborators)
+        by_path = {change.path: change for change in self.data.work.changes}
+        selected = tuple(by_path[path] for path in paths if path in by_path)
+        context = commit_context(repo, self.collaborators, selected)
+        dialog = CommitDialog(
+            self, head.branch, len(paths), self.message.toPlainText(), self.collaborators,
+            forced_agent=context.agent if context.automatic else None,
+            attribution_error=context.error,
+        )
 
         if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.can_submit():
             return
         author, message = dialog.author(), dialog.commit_message()
-        self._write(lambda: repo.commit_selected(paths, message, head, author=author), "已创建提交",
-                    after=self.message.clear)
+
+        def work():
+            result = repo.commit_selected(paths, message, head, author=author)
+            if context.agent is not None and context.automatic:
+                clear_committed_claims(repo, self.collaborators, selected)
+            return result
+
+        self._write(work, "已创建提交", after=self.message.clear)
+
+    def _open_task_path(self, path: str):
+        if self.repo is None or path_key(path) == path_key(self.repo.root):
+            return
+        self.open_repo(path)
+
+    def _new_worktree(self):
+        if self.repo is None or self.data is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("新建 worktree")
+        dialog.setMinimumWidth(470)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        agent_picker = QComboBox()
+        for agent in self.collaborators.agents:
+            agent_picker.addItem(agent.name, agent.id)
+        module = QLineEdit()
+        module.setPlaceholderText("例如 电机驱动")
+        baseline = QComboBox()
+        current = self.data.work.head.branch
+        if current:
+            baseline.addItem(f"当前分支 {current} 最新", f"refs/heads/{current}")
+        for branch in sorted(self.data.branches, key=lambda item: item.name.casefold()):
+            if branch.name != current:
+                baseline.addItem(branch.name, branch.ref)
+        if not baseline.count() and self.data.work.head.oid:
+            baseline.addItem("当前 HEAD", self.data.work.head.oid)
+        form.addRow("Agent", agent_picker)
+        form.addRow("模块", module)
+        form.addRow("基线", baseline)
+        layout.addLayout(form)
+        hint = label("一个独立 worktree 只属于一个 Agent 和一个完整模块。创建后会自动切换过去。", "quiet")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        buttons = dialog_buttons(dialog, "创建", icon_name="plus")
+        confirm = next(item for item in buttons.buttons()
+                       if buttons.buttonRole(item) == QDialogButtonBox.ButtonRole.AcceptRole)
+        confirm.setEnabled(bool(self.collaborators.agents))
+        module.textChanged.connect(lambda text: confirm.setEnabled(bool(text.strip() and agent_picker.count())))
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        agent_id = agent_picker.currentData()
+        module_name = module.text().strip()
+        chosen_baseline = baseline.currentData() or ""
+
+        def done(path):
+            self._set_notice(f"已创建 worktree：{path.name}", success=True)
+            self.open_repo(path)
+
+        self._action(
+            "正在创建 worktree…",
+            lambda: create_worktree(self.repo, self.collaborators, agent_id, module_name, chosen_baseline),
+            done,
+        )
+
+    def _assign_worktree(self, path: str):
+        snapshot = next((item for item in self._task_snapshots if item.key == path_key(path)), None)
+        if snapshot is None or snapshot.is_main:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("分配 worktree")
+        dialog.setMinimumWidth(440)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        agent_picker = QComboBox()
+        for agent in self.collaborators.agents:
+            agent_picker.addItem(agent.name, agent.id)
+        existing = agent_picker.findData(snapshot.agent_id)
+        if existing >= 0:
+            agent_picker.setCurrentIndex(existing)
+        module = QLineEdit(snapshot.module)
+        module.setPlaceholderText("这个 worktree 负责的完整模块")
+        form.addRow("Agent", agent_picker)
+        form.addRow("模块", module)
+        layout.addLayout(form)
+        layout.addWidget(label("已有 Agent 的 worktree 只有在干净且没有新增提交时才能改派。", "quiet"))
+        buttons = dialog_buttons(dialog, "保存")
+        confirm = next(item for item in buttons.buttons()
+                       if buttons.buttonRole(item) == QDialogButtonBox.ButtonRole.AcceptRole)
+        confirm.setEnabled(bool(agent_picker.count()))
+        module.textChanged.connect(lambda text: confirm.setEnabled(bool(text.strip() and agent_picker.count())))
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        agent_id = agent_picker.currentData()
+        module_name = module.text().strip()
+
+        def done(_value):
+            self._set_notice("worktree 归属已保存", success=True)
+
+        self._action(
+            "正在保存 worktree 归属…",
+            lambda: assign_worktree(self.repo, self.collaborators, path, agent_id, module_name) or True,
+            done,
+        )
+
+    def _cleanup_worktree(self, path: str):
+        snapshot = next((item for item in self._task_snapshots if item.key == path_key(path)), None)
+        if snapshot is None or snapshot.is_main:
+            return
+        if not self._confirm(
+            "清理 worktree",
+            f"清理 {snapshot.path.name} 及其分支 {snapshot.branch}？\n只有已经合并且工作区干净的 worktree 才能直接清理。",
+            "清理",
+        ):
+            return
+
+        def attempt():
+            try:
+                cleanup_worktree(self.repo, path, force=False)
+                return ""
+            except GitFailure as error:
+                if "拒绝清理" in str(error):
+                    return str(error)
+                raise
+
+        def checked(reason):
+            if not reason:
+                self._set_notice("已清理 worktree 和已合并分支", success=True)
+                return
+            if self._confirm(
+                "强制清理 worktree",
+                f"{reason}\n\n强制清理会丢弃该 worktree 中尚未提交的改动，并强制删除它的分支。确定继续？",
+                "强制清理",
+            ):
+                self._action(
+                    "正在强制清理 worktree…",
+                    lambda: cleanup_worktree(self.repo, path, force=True) or True,
+                    lambda _value: self._set_notice("已强制清理 worktree 和分支", success=True),
+                )
+            else:
+                self._set_notice("已取消清理")
+
+        self._action("正在检查 worktree…", attempt, checked)
+
+    def _clear_claims(self):
+        if self.repo is None or not self._confirm(
+            "清除文件登记", "清除当前主工作区和当前分支的全部待提交 Agent 登记？", "清除登记"
+        ):
+            return
+
+        def done(count):
+            self._set_notice(f"已清除 {count} 个文件登记", success=True)
+
+        self._action(
+            "正在清除文件登记…",
+            lambda: ClaimStore(self.repo, self.collaborators).clear(),
+            done,
+        )
 
     def _create_branch(self):
         repo, head = self.repo, self.data.work.head
@@ -1908,6 +2207,14 @@ class Workbench(QMainWindow):
 
     def _switch_branch(self):
         repo, head, branch = self.repo, self.data.work.head, self._branch()
+        store = ClaimStore(repo, self.collaborators)
+        if store.has_current() and not self._confirm(
+            "保留文件登记",
+            f"当前分支 {head.branch} 还有 Agent 文件登记。\n切换后这些登记会在本分支保留但不生效，"
+            "切回来时会重新检查文件内容。继续切换？",
+            "继续切换",
+        ):
+            return
         self._write(lambda: repo.switch_branch(branch, head), f"已切换到 {branch.name}")
 
     def _confirm(self, title, body, action):

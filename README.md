@@ -7,7 +7,9 @@ Git 工作台（Git Workbench）是一个面向 Windows 的本地 Git 桌面客�
 ## 功能亮点
 
 - **本地 Git 工作区** 查看文件状态和差异，按文件选择并提交，保留其他文件的暂存状态。
-- **提交身份与 Agent 协作** 提交时可选择本人或具体 Agent 作为作者，并按协作者为提交图节点着色。
+- **自动身份与 Agent 协作** 独立 worktree 自动归属唯一 Agent，主工作区按文件登记自动写入 `Agent: <id>`，并按协作者为提交图节点着色。
+- **多 worktree 任务面板** 在侧边栏查看各 Agent、模块、分支、改动、领先落后、最近提交和待提交登记，支持创建、切换、改派、清理及路径冲突提醒。
+- **命令行入口** `git workbench collaborators` 读取本机身份，`git workbench claim` 登记文件，`git workbench commit` 提交已暂存文件并自动归属。
 - **分支与提交图** 显示本地分支、标签、分叉和合并关系，支持切换、合并、删除分支及恢复历史版本。
 - **统计视图** 每周提交柱状图与热力图并排展示，下方集中显示模块改动和普通提交明细。
 - **远程仓库操作** 配置多个远程、选择项目级推送目标，执行拉取和推送。
@@ -19,6 +21,8 @@ Git 工作台（Git Workbench）是一个面向 Windows 的本地 Git 桌面客�
 ### 使用 Windows 发行包
 
 从项目发布页下载并解压 Windows 发行包，运行 `GitWorkbench.exe`。请保留 `GitWorkbench` 目录及其中附带的运行库。若发行包自带 Git，工作台会优先使用随包 Git。否则使用系统 PATH 中的 Git for Windows。
+
+把发行目录加入 PATH 后，还可以使用同目录中的 `git-workbench.exe`。它与窗口程序共用协作者配置，供 Agent 和命令行调用。
 
 更多说明见 [安装与启动](docs/install.md)。
 
