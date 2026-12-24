@@ -103,12 +103,14 @@ def file_icon(path: str) -> QIcon:
     return toolbar_icon("file", color)
 
 
-def _git_mark(size: int) -> QImage:
-    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
-    image.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.scale(size / 64, size / 64)
+# The branch on the app mark and the ink it is drawn with, in the tile's 64-unit square.
+MARK_STROKES = (((20, 16), (45, 41)), ((28, 24), (28, 46)))
+MARK_NODES = ((28, 24), (45, 41), (28, 46))
+MARK_INK = "#fff9f0"
+
+
+def mark_tile_path() -> QPainterPath:
+    """The rounded tile behind the branch, in a 64-unit square."""
     tile = QPainterPath()
     tile.moveTo(27, 6)
     tile.quadTo(32, 1, 37, 6)
@@ -119,18 +121,31 @@ def _git_mark(size: int) -> QImage:
     tile.lineTo(6, 37)
     tile.quadTo(1, 32, 6, 27)
     tile.closeSubpath()
+    return tile
+
+
+def mark_tile_gradient() -> QLinearGradient:
     gradient = QLinearGradient(13, 9, 52, 56)
     gradient.setColorAt(0, QColor("#ff9461"))
     gradient.setColorAt(0.48, QColor("#f36b44"))
     gradient.setColorAt(1, QColor("#df472c"))
-    painter.fillPath(tile, gradient)
-    off_white = QColor("#fff9f0")
-    painter.setPen(QPen(off_white, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    painter.drawLine(QPointF(20, 16), QPointF(45, 41))
-    painter.drawLine(QPointF(28, 24), QPointF(28, 46))
+    return gradient
+
+
+def _git_mark(size: int) -> QImage:
+    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.scale(size / 64, size / 64)
+    painter.fillPath(mark_tile_path(), mark_tile_gradient())
+    ink = QColor(MARK_INK)
+    painter.setPen(QPen(ink, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    for (x1, y1), (x2, y2) in MARK_STROKES:
+        painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(off_white)
-    for x, y in ((28, 24), (45, 41), (28, 46)):
+    painter.setBrush(ink)
+    for x, y in MARK_NODES:
         painter.drawEllipse(QPointF(x, y), 4.8, 4.8)
     painter.end()
     return image

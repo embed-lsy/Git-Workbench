@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .boot import BOOT_SETTING, boot_animation_enabled
 from .button_sound import play_action_sound
 from .collaboration import Agent, Collaborators, activity_report, email_set, unique_id
 from .commit_dialog import CommitDialog
@@ -787,6 +788,10 @@ class Workbench(QMainWindow):
                                   if self.settings is not None else True)
         self.auto_open.toggled.connect(self._save_auto_open)
         content.addWidget(self.auto_open)
+        self.boot_animation = QCheckBox("启动时播放开机动画")
+        self.boot_animation.setChecked(boot_animation_enabled(self.settings))
+        self.boot_animation.toggled.connect(self._save_boot_animation)
+        content.addWidget(self.boot_animation)
         layout.addWidget(startup)
 
         identity, content = panel(margins=(14, 12, 14, 12), spacing=8)
@@ -858,12 +863,18 @@ class Workbench(QMainWindow):
         sections.currentRowChanged.connect(lambda row: page.ensureWidgetVisible(anchors[row], 0, 10) if row >= 0 else None)
         return sections, page
 
-    def _save_auto_open(self, enabled):
+    def _save_startup(self, setting, value):
         if self.settings is not None:
-            self.settings.setValue(_OPEN_LAST_SETTING, enabled)
+            self.settings.setValue(setting, value)
             self.settings.sync()
             if self.settings.status() != QSettings.Status.NoError:
                 self._set_notice("无法保存启动设置。", fail=True)
+
+    def _save_auto_open(self, enabled):
+        self._save_startup(_OPEN_LAST_SETTING, enabled)
+
+    def _save_boot_animation(self, enabled):
+        self._save_startup(BOOT_SETTING, enabled)
 
     def _update_sound_settings(self, _value=None, *, save=True):
         self._sound_generation += 1
@@ -1323,13 +1334,13 @@ class Workbench(QMainWindow):
         previous = self._historical() if keep_selection else None
         selected = head_row = None
         roles = tuple(self.collaborators.role(commit) for commit in snapshot.history)
+        order = self.collaborators.role_order()
+        colors = {role: self.collaborators.role_color(role) for role in order}
         if self.graph_mode.currentIndex() == 1:
-            order = self.collaborators.role_order()
             lanes = {role: index * 2 for index, role in enumerate(order)}
-            colors = {role: self.collaborators.role_color(role) for role in order}
             rows, width = collaborator_graph_rows(snapshot.history, roles, lanes, colors)
         else:
-            rows, width = graph_rows(snapshot.history, roles)
+            rows, width = graph_rows(snapshot.history, roles, colors)
         unit = 17 if width <= 9 else 12
         self.history_graph.unit = unit
         self.history.blockSignals(True)

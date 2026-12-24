@@ -1,9 +1,10 @@
 import sys
 
-from PySide6.QtCore import QSettings, QTimer, Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 
+from git_workbench.boot import BootAnimation
 from git_workbench.icons import application_icon
 from git_workbench.ui import Workbench
 
@@ -20,11 +21,14 @@ def main():
     app.setFont(font)
     settings = QSettings("GitWorkbench", "GitWorkbench")
     window = Workbench(settings)
-    window.show()
-    if len(sys.argv) == 2:
-        QTimer.singleShot(0, lambda: window.open_repo(sys.argv[1]))
-    else:
-        QTimer.singleShot(0, window.open_last_project)
+
+    def open_project():
+        if len(sys.argv) == 2:
+            window.open_repo(sys.argv[1])
+        else:
+            window.open_last_project()
+
+    BootAnimation(window, settings).start(open_project)
     return app.exec()
 
 

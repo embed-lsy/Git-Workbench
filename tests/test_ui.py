@@ -9,9 +9,12 @@ from subprocess import TimeoutExpired
 from threading import Event
 from unittest.mock import Mock, call, patch
 
-from PySide6.QtCore import QPoint, QSettings, QTimer, Qt
+from PySide6.QtCore import QPoint, QRect, QSettings, QTimer, Qt
+from PySide6.QtGui import QImage, QPainter
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFormLayout, QLabel, QListWidget, QPushButton, QWidget
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QFileDialog, QFormLayout, QLabel, QListWidget, QPushButton, QStyle, QStyleOptionViewItem, QWidget,
+)
 
 from git_workbench.collaboration import Agent, Collaborators, email_set
 from git_workbench.gitrepo import _run
@@ -588,6 +591,61 @@ class UserFlowTests(unittest.TestCase):
         self.assertFalse(self.window.sound_enabled.isChecked())
         self.assertEqual(self.window.sound_volume.value(), 57)
         self.assertEqual(self.window.sound_level.text(), "57%")
+
+    def test_commit_graph_nodes_use_collaborator_colors_in_both_views(self):
+        day = date.today().isoformat()
+        gpt = replace(commit("a", "Agent 一"), email="gpt@example.test", date=day,
+                      message="Agent 一\n\n[ChatGPT]")
+        zcode = replace(commit("b", "Agent 二", gpt), email="zcode@example.test", date=day,
+                        message="Agent 二\n\n[ZCode]")
+        head = replace(commit("c", "本人提交", zcode), email="me@example.test", date=day)
+        self.show_state("main", (head, zcode, gpt))
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.data is not None, "open project")
+        self.window._save_collaborators(Collaborators(
+            email_set("me@example.test"),
+            (Agent("chatgpt", "ChatGPT", email_set("gpt@example.test"), "[ChatGPT]"),
+             Agent("zcode", "ZCode", email_set("zcode@example.test"), "[ZCode]")),
+        ))
+        self.window.nav.button(1).click()
+
+        expected_roles = ["mine", "agent:zcode", "agent:chatgpt"]
+        expected_colors = ["#63adff", "#4dd4ba", "#c29bf2"]
+
+        def graph_rows():
+            return [self.window.history.topLevelItem(row).data(0, Qt.ItemDataRole.UserRole)
+                    for row in range(self.window.history.topLevelItemCount())]
+
+        def painted_node_colors(rows):
+            colors = []
+            for index_in_tree, graph in enumerate(rows):
+                option = QStyleOptionViewItem()
+                option.rect = QRect(0, 0, 110, 30)
+                option.state = QStyle.StateFlag.State_Enabled
+                image = QImage(110, 30, QImage.Format.Format_ARGB32_Premultiplied)
+                image.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(image)
+                item = self.window.history.topLevelItem(index_in_tree)
+                index = self.window.history.indexFromItem(item, 0)
+                self.window.history_graph.paint(painter, option, index)
+                painter.end()
+                x = 11 + round(graph.lane * self.window.history_graph.unit)
+                colors.append(image.pixelColor(x, 15).name())
+            return colors
+
+        self.window.graph_mode.setCurrentIndex(0)
+        branch_rows = graph_rows()
+        self.assertEqual([row.role for row in branch_rows], expected_roles)
+        self.assertEqual([row.hue for row in branch_rows], expected_colors)
+        self.assertEqual(painted_node_colors(branch_rows), expected_colors)
+
+        self.window.graph_mode.setCurrentIndex(1)
+        collaborator_rows = graph_rows()
+        self.assertEqual([row.lane for row in collaborator_rows], [0, 4, 2])
+        self.assertEqual([row.role for row in collaborator_rows], expected_roles)
+        self.assertEqual([row.hue for row in collaborator_rows], expected_colors)
+        self.assertEqual(painted_node_colors(collaborator_rows), expected_colors)
 
     def test_collaborator_lanes_statistics_and_file_first_commit_review(self):
         day = date.today().isoformat()

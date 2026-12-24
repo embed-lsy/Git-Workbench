@@ -534,7 +534,8 @@ class _GraphRow:
     hue: str = ""
 
 
-def graph_rows(commits: tuple[Commit, ...], roles: tuple[str, ...] = ()) -> tuple[list[_GraphRow], int]:
+def graph_rows(commits: tuple[Commit, ...], roles: tuple[str, ...] = (),
+               role_colors: dict[str, str] | None = None) -> tuple[list[_GraphRow], int]:
     lanes: list[tuple[str, int]] = []
     colors = 0
     width = 1
@@ -562,7 +563,8 @@ def graph_rows(commits: tuple[Commit, ...], roles: tuple[str, ...] = ()) -> tupl
         for parent in commit.parents:
             column, edge_color = after[parent]
             edges.append(_Edge(lane, column, edge_color, 0.5, 1))
-        rows.append(_GraphRow(lane, color, tuple(edges), roles[row_index] if roles else ""))
+        role = roles[row_index] if roles else ""
+        rows.append(_GraphRow(lane, color, tuple(edges), role, role_colors.get(role, "") if role_colors else ""))
         width = max(width, lane + 1, len(lanes))
     return rows, width
 
