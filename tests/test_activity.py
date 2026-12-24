@@ -4,11 +4,12 @@ import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from git_workbench.collaboration import Agent, Collaborators, activity_report, email_set
-from git_workbench.gitrepo import Commit, CommitFile, Repository
+from git_workbench.collaboration import Agent, Collaborators, activity_report, email_set, week_bounds
+from git_workbench.gitrepo import Commit, CommitActivity, CommitFile, Repository
 
 
 class GitActivityTests(unittest.TestCase):
@@ -69,6 +70,21 @@ class GitActivityTests(unittest.TestCase):
                 self.assertEqual(len(report.merges), 1)
                 self.assertEqual(len(dict(report.modules)["src"]["mine"]), 2)
                 self.assertEqual(repo.commit_activity((history["空提交"].oid,), "2024-10-28", "2024-10-28"), ())
+
+    def test_activity_report_keeps_week_bounds_inside_the_selected_range(self):
+        monday = Commit("a" * 40, (), "Me", "2026-12-07", "", "周一开始", "me@example.test", "周一开始")
+        sunday = replace(monday, oid="b" * 40, date="2026-12-13", subject="周日结束", message="周日结束")
+        profile = Collaborators(email_set("me@example.test"))
+        report = activity_report(
+            (CommitActivity(monday, ("src/a.c",)), CommitActivity(sunday, ("src/b.c",))),
+            profile, "2026-12-08", "2026-12-15",
+        )
+        self.assertEqual((report.start, report.end), ("2026-12-08", "2026-12-15"))
+        self.assertEqual(week_bounds("2026-12-07"), (date(2026, 12, 7), date(2026, 12, 13)))
+        self.assertEqual(week_bounds("2026-12-07", report.start, report.end),
+                         (date(2026, 12, 8), date(2026, 12, 13)))
+        self.assertEqual(week_bounds("2026-12-14", report.start, report.end),
+                         (date(2026, 12, 14), date(2026, 12, 15)))
 
     def test_shared_identity_marker_and_local_override(self):
         email = "shared@example.test"

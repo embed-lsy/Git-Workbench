@@ -179,6 +179,8 @@ class ActivityReport:
     totals: dict[str, int]
     shared_files: int
     roles: tuple[str, ...] = ()
+    start: str = ""
+    end: str = ""
 
 
 def module_name(path: str) -> str:
@@ -219,4 +221,14 @@ def activity_report(data: tuple[CommitActivity, ...], profile: Collaborators, st
 
     folders = sorted(modules, key=lambda name: (-sum(map(len, modules[name].values())), name.casefold()))
     return ActivityReport(ordinary, merges, groups(weeks, sorted(weeks)), groups(modules, folders),
-                          totals, len(touched["mine"] & agent_files), roles)
+                          totals, len(touched["mine"] & agent_files), roles, start, end)
+
+
+def week_bounds(week: str, start: str = "", end: str = "") -> tuple[date, date]:
+    first = date.fromisoformat(week)
+    last = first + timedelta(days=6)
+    if start:
+        first = max(first, date.fromisoformat(start))
+    if end:
+        last = min(last, date.fromisoformat(end))
+    return first, last

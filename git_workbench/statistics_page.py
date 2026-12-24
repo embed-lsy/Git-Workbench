@@ -5,9 +5,21 @@ from PySide6.QtWidgets import (
     QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .collaboration import module_name
+from .collaboration import module_name, week_bounds
 from .motion import PageReveal
 from .widgets import button, label, panel, section_title
+
+
+def _short_week_range(first, last):
+    if first == last:
+        return first.strftime("%m-%d")
+    return f"{first.strftime('%m-%d')}~{last.strftime('%m-%d')}"
+
+
+def _long_week_range(first, last):
+    if first == last:
+        return first.isoformat()
+    return f"{first.isoformat()} 至 {last.isoformat()}"
 
 
 class CommitTrend(QWidget):
@@ -20,16 +32,18 @@ class CommitTrend(QWidget):
         self.names = {}
         self.colors = {}
         self._bars = []
+        self._ranges = {}
         self.setMinimumSize(180, 125)
         self.setMouseTracking(True)
         self.setAccessibleName("每周提交趋势")
 
-    def set_weeks(self, weeks, roles=(), names=None, colors=None):
+    def set_weeks(self, weeks, roles=(), names=None, colors=None, start="", end=""):
         self.weeks = weeks
         self.roles = roles
         self.names = names or {}
         self.colors = colors or {}
         self._bars.clear()
+        self._ranges = {week: week_bounds(week, start, end) for week, _ in weeks}
         self.setToolTip("")
         self.unsetCursor()
         self.update()
@@ -42,7 +56,7 @@ class CommitTrend(QWidget):
             painter.setPen(QColor("#a7a7a7"))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "所选范围没有普通提交")
             return
-        graph = QRectF(42, 9, self.width() - 54, self.height() - 34)
+        graph = QRectF(42, 9, self.width() - 54, self.height() - 46)
         scale = ((largest + 3) // 4) * 4
         slot = graph.width() / len(self.weeks)
         bar_width = min(32, slot * 0.68)
@@ -53,7 +67,7 @@ class CommitTrend(QWidget):
             painter.setPen(QColor("#a7a7a7"))
             painter.drawText(QRectF(0, y - 8, 34, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                              str(scale * step // 4))
-        label_step = max(1, int(43 / max(slot, 1)) + 1)
+        label_step = max(1, int(44 / max(slot, 1)) + 1)
         for index, (week, groups) in enumerate(self.weeks):
             x = graph.left() + (index + 0.5) * slot
             y = graph.bottom()
@@ -66,9 +80,16 @@ class CommitTrend(QWidget):
                     self._bars.append((block, week, role, count))
                     y -= height
             if index % label_step == 0:
+                first, last = self._ranges[week]
                 painter.setPen(QColor("#a7a7a7"))
-                painter.drawText(QRectF(x - 25, graph.bottom() + 3, 50, 17),
-                                 Qt.AlignmentFlag.AlignCenter, week[5:])
+                if first == last:
+                    painter.drawText(QRectF(x - 28, graph.bottom() + 3, 56, 28),
+                                     Qt.AlignmentFlag.AlignCenter, _short_week_range(first, last))
+                else:
+                    painter.drawText(QRectF(x - 28, graph.bottom() + 3, 56, 14),
+                                     Qt.AlignmentFlag.AlignCenter, first.strftime("%m-%d"))
+                    painter.drawText(QRectF(x - 28, graph.bottom() + 17, 56, 14),
+                                     Qt.AlignmentFlag.AlignCenter, "~" + last.strftime("%m-%d"))
 
     def _at(self, point):
         return next(((week, role, count) for rect, week, role, count in self._bars if rect.contains(point)), None)
@@ -76,7 +97,11 @@ class CommitTrend(QWidget):
     def mouseMoveEvent(self, event):
         bar = self._at(event.position())
         caption = self.names.get(bar[1], bar[1]) if bar else ""
-        self.setToolTip(f"{bar[0]} 当周 · {caption} · {bar[2]} 次提交" if bar else "")
+        if bar:
+            first, last = self._ranges[bar[0]]
+            self.setToolTip(f"{_long_week_range(first, last)} 当周 · {caption} · {bar[2]} 次提交")
+        else:
+            self.setToolTip("")
         self.setCursor(Qt.CursorShape.PointingHandCursor if bar else Qt.CursorShape.ArrowCursor)
 
     def mousePressEvent(self, event):
@@ -189,7 +214,7 @@ class StatisticsPage(QWidget):
         self.heatmap.setCornerButtonEnabled(False)
         self.heatmap.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.heatmap.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.heatmap.horizontalHeader().setMinimumSectionSize(50)
+        self.heatmap.horizontalHeader().setMinimumSectionSize(84)
         self.heatmap.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.heatmap.verticalHeader().setDefaultSectionSize(24)
         self.heatmap.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
@@ -274,11 +299,12 @@ class StatisticsPage(QWidget):
         self.details_model.names = names
         self.details_model.colors = colors
 
-    def _show_heatmap(self, weeks, roles, names, colors):
+    def _show_heatmap(self, weeks, roles, names, colors, start="", end=""):
         self.heatmap.clear()
         self.heatmap.setRowCount(len(roles))
         self.heatmap.setColumnCount(len(weeks))
-        self.heatmap.setHorizontalHeaderLabels([week[5:] for week, _ in weeks])
+        ranges = {week: week_bounds(week, start, end) for week, _ in weeks}
+        self.heatmap.setHorizontalHeaderLabels([_short_week_range(*ranges[week]) for week, _ in weeks])
         self.heatmap.setVerticalHeaderLabels([names.get(role, role) for role in roles])
         peak = max((len(entries) for _, groups in weeks for entries in groups.values()), default=1)
         for row, role in enumerate(roles):
@@ -289,7 +315,8 @@ class StatisticsPage(QWidget):
                 count = len(groups.get(role, ()))
                 item = QTableWidgetItem(str(count))
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                item.setToolTip(f"{week} 当周 · {name} · {count} 次提交")
+                first, last = ranges[week]
+                item.setToolTip(f"{_long_week_range(first, last)} 当周 · {name} · {count} 次提交")
                 if count:
                     fraction = 0.18 + 0.37 * count / peak
                     item.setBackground(QColor(*(round(32 + (channel - 32) * fraction) for channel in channels)))
@@ -323,8 +350,8 @@ class StatisticsPage(QWidget):
         self.status.setToolTip("所选日期、分支范围内，自己和 Agent 都改动过的路径数。")
         for role in roles:
             self.numbers[role].setText(str(report.totals[role]))
-        self.trend.set_weeks(report.weeks, roles, names, colors)
-        self._show_heatmap(report.weeks, roles, names, colors)
+        self.trend.set_weeks(report.weeks, roles, names, colors, start=report.start, end=report.end)
+        self._show_heatmap(report.weeks, roles, names, colors, report.start, report.end)
         self.modules.clear()
         for row, (folder, _) in enumerate(report.modules):
             self.modules.addItem(folder)
@@ -359,7 +386,8 @@ class StatisticsPage(QWidget):
             return
         groups = dict(self.report.weeks)[week]
         caption = self.details_model.names.get(role, role)
-        self._show_entries(f"{week} 当周 · {caption}", groups.get(role, ()))
+        first, last = week_bounds(week, self.report.start, self.report.end)
+        self._show_entries(f"{_long_week_range(first, last)} 当周 · {caption}", groups.get(role, ()))
 
     def _module_selected(self, row):
         if not self.report or row < 0:

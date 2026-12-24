@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFormLayout, QLabel, QListWidget, QPushButton, QStyle, QStyleOptionViewItem, QWidget,
 )
 
-from git_workbench.collaboration import Agent, Collaborators, email_set
+from git_workbench.collaboration import Agent, Collaborators, activity_report, email_set
 from git_workbench.gitrepo import _run
 from git_workbench.gitrepo import (
     Branch, Commit, CommitActivity, CommitAuthor, CommitFile, FileChange, GitFailure, GitResult, Head, NotRepository, PullContext, PullRequest,
@@ -736,6 +736,31 @@ class UserFlowTests(unittest.TestCase):
         self.assertEqual(self.window.tabs.currentIndex(), 1)
         self.assertEqual(self.window._historical(), agent)
         self.assertEqual(self.window.commit_review.currentIndex(), 0)
+
+    def test_weekly_statistics_dates_show_the_selected_week_range(self):
+        tuesday = Commit("a" * 40, (), "Me", "2026-12-08", "", "周二提交", "me@example.test", "周二提交")
+        wednesday = replace(tuesday, oid="b" * 40, date="2026-12-09", subject="周三提交", message="周三提交")
+        profile = Collaborators(email_set("me@example.test"))
+        report = activity_report(
+            (CommitActivity(tuesday, ("src/a.c",)), CommitActivity(wednesday, ("src/b.c",))),
+            profile, "2026-12-01", "2026-12-15",
+        )
+        stats = self.window.statistics
+        stats._reveal.enabled = False
+        stats.show_report(
+            report,
+            {role: profile.role_name(role) for role in report.roles},
+            {role: profile.role_color(role) for role in report.roles},
+        )
+        self.assertEqual([stats.heatmap.horizontalHeaderItem(column).text() for column in range(3)],
+                         ["12-01~12-06", "12-07~12-13", "12-14~12-15"])
+        self.assertEqual(stats.trend._ranges["2026-12-07"], (date(2026, 12, 7), date(2026, 12, 13)))
+        cell = stats.heatmap.item(report.roles.index("mine"), 1)
+        self.assertIn("2026-12-07 至 2026-12-13 当周", cell.toolTip())
+        stats._week_selected(report.roles.index("mine"), 1)
+        self.assertEqual(stats.detail_title.text(), "2026-12-07 至 2026-12-13 当周 · 我的 · 2 项")
+        self.assertEqual([stats.details_model.index(row, 0).data() for row in range(2)],
+                         ["2026-12-09", "2026-12-08"])
 
     def test_head_is_marked_and_can_be_located_when_other_branch_is_first(self):
         old = commit("a", "older version")
