@@ -2,5 +2,10 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+.idea/
+.vscode/
+.coverage
+htmlcov/
+*.log
 /build/
 /dist/

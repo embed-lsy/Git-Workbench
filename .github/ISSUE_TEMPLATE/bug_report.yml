@@ -1,0 +1,101 @@
+name: 问题反馈
+description: 报告可复现的界面、Git 操作或配置问题
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。提交前请搜索已有 Issue，并移除令牌、密码、私人仓库地址、本机用户目录和未脱敏截图。安全漏洞请不要使用公开 Issue，请阅读 SECURITY.md。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 简要说明发生了什么，以及影响哪些操作。
+      placeholder: 在统计页切换分支范围后……
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请提供尽可能小的复现步骤，最好使用临时测试仓库和合成提交。
+      placeholder: |
+        1. 打开一个测试仓库
+        2. 点击……
+        3. 观察到……
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+      description: 你期望界面或 Git 状态是什么样。
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 实际发生了什么。如有报错，请先移除敏感信息。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: run_mode
+    attributes:
+      label: 运行方式
+      options:
+        - Windows 发行包
+        - 从源码运行
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: 应用版本或提交标识
+      description: 如果不知道具体版本，可以填写下载日期或分支名称。
+      placeholder: 例如 v0.1.0 或某个提交短哈希
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本
+      placeholder: 例如 Windows 11 24H2
+    validations:
+      required: true
+
+  - type: input
+    id: git
+    attributes:
+      label: Git 版本与来源
+      placeholder: 例如 Git for Windows 2.52 或发行包内置 Git
+    validations:
+      required: false
+
+  - type: textarea
+    id: details
+    attributes:
+      label: 补充信息
+      description: 可填写 Python、PySide6、日志、操作详情或已脱敏截图说明。
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 Issue，并确认没有重复报告。
+          required: true
+        - label: 我已移除令牌、密码、私人路径、个人邮箱和真实仓库敏感信息。
+          required: true
