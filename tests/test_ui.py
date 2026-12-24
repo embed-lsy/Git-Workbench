@@ -26,6 +26,7 @@ from git_workbench.recent_projects import RecentProjects
 from git_workbench.remote_dialogs import RemoteDialog
 from git_workbench.ui import Workbench
 from git_workbench.widgets import DiffView
+from git_workbench.worktrees import TaskSnapshot
 
 
 def commit(digit, subject, *parents):
@@ -363,6 +364,32 @@ class UserFlowTests(unittest.TestCase):
 
         self.wait_for(lambda: self.window.data is self.snapshot, "load the new project's Git status")
         self.assertIn("HEAD bbbbbbbb", self.window.head_badge.text())
+
+    def test_switching_branch_owned_by_worktree_opens_that_worktree(self):
+        self.window.timer.stop()
+        self.show_state("main", (commit("a", "main"),))
+        self.snapshot = replace(
+            self.snapshot,
+            branches=(*self.snapshot.branches, Branch("task/chatgpt/电机驱动", self.snapshot.work.head.oid)),
+        )
+        self.repo.snapshot.side_effect = lambda *_: self.snapshot
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.data is self.snapshot, "open repository with worktree branch")
+        worktree_path = Path("worktree-demo")
+        self.window._task_snapshots = (TaskSnapshot(
+            path=worktree_path, is_main=False, agent_id="chatgpt", module="电机驱动",
+            branch="task/chatgpt/电机驱动",
+        ),)
+        self.window._fill_branches(self.window.data)
+        rows = [self.window.branches.item(index) for index in range(self.window.branches.count())]
+        occupied = next(row for row in rows if row.data(Qt.ItemDataRole.UserRole).name == "task/chatgpt/电机驱动")
+        self.assertIn("worktree", occupied.text())
+        self.window.branches.setCurrentItem(occupied)
+        with patch.object(self.window, "open_repo") as open_repo:
+            self.window._switch_branch()
+            open_repo.assert_called_once_with(worktree_path)
+        self.repo.switch_branch.assert_not_called()
 
     def test_open_commit_external_refresh_and_restore_through_window(self):
         path = "firmware/driver.c"

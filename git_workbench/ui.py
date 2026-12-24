@@ -1243,6 +1243,7 @@ class Workbench(QMainWindow):
                 current = snapshot
             snapshots.append(snapshot)
         self.task_panel.set_tasks(tuple(snapshots), self.collaborators, self.repo.root)
+        self._mark_occupied_branches()
         if current is not None and current.conflict:
             if current.unresolved:
                 text = "当前工作区存在 Git 冲突。请先解决冲突再继续操作。"
@@ -1424,6 +1425,28 @@ class Workbench(QMainWindow):
         target = chosen or active
         self.branches.setCurrentItem(target)
         self.branches.blockSignals(False)
+        self._mark_occupied_branches()
+
+    def _mark_occupied_branches(self):
+        if self.repo is None:
+            return
+        current = path_key(self.repo.root)
+        occupied = {
+            snapshot.branch: snapshot for snapshot in self._task_snapshots
+            if not snapshot.is_main and snapshot.branch and snapshot.key != current
+        }
+        for index in range(self.branches.count()):
+            row = self.branches.item(index)
+            branch = row.data(DATA_ROLE)
+            if branch is None:
+                continue
+            snapshot = occupied.get(branch.name)
+            if snapshot is None:
+                row.setText(branch.name)
+                row.setToolTip(f"{branch.name}\n{branch.oid}")
+            else:
+                row.setText(f"{branch.name} · worktree")
+                row.setToolTip(f"{branch.name}\n已在 {snapshot.path} 中检出。点击切换会打开该 worktree。")
 
     def _fill_history(self, snapshot, *, keep_selection):
         previous = self._historical() if keep_selection else None
@@ -2207,6 +2230,13 @@ class Workbench(QMainWindow):
 
     def _switch_branch(self):
         repo, head, branch = self.repo, self.data.work.head, self._branch()
+        occupied = next((snapshot for snapshot in self._task_snapshots
+                         if not snapshot.is_main and snapshot.branch == branch.name
+                         and snapshot.key != path_key(repo.root)), None)
+        if occupied is not None:
+            self._set_notice(f"{branch.name} 正在 worktree 中检出，已打开 {occupied.path.name}", success=True)
+            self.open_repo(occupied.path)
+            return
         store = ClaimStore(repo, self.collaborators)
         if store.has_current() and not self._confirm(
             "保留文件登记",
