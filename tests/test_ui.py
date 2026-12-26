@@ -25,6 +25,7 @@ from git_workbench.gitrepo import (
 )
 from git_workbench.recent_projects import RecentProjects
 from git_workbench.remote_dialogs import RemoteDialog
+from git_workbench.statistics_page import CommitHeatmap
 from git_workbench.ui import Workbench
 from git_workbench.widgets import DiffView
 from git_workbench.worktrees import TaskSnapshot, TaskState
@@ -768,22 +769,24 @@ class UserFlowTests(unittest.TestCase):
         self.assertEqual(stats.modules.geometry().top(), stats.details.geometry().top())
         self.assertIs(charts.parentWidget(), changes.parentWidget())
         self.assertLess(charts.geometry().bottom(), changes.geometry().top())
-        self.assertFalse(stats.heatmap.isCornerButtonEnabled())
+        self.assertEqual(stats.heatmap.palette_mode, "role")
         self.wait_for(lambda: bool(stats.trend._bars), "paint the commit trend")
         bar = next(rect for rect, _, role, _ in stats.trend._bars if role == "agent:bot")
         QTest.mouseClick(stats.trend, Qt.MouseButton.LeftButton, pos=bar.center().toPoint())
         self.assertIn("当周 · Bot", stats.detail_title.text())
         self.assertEqual(stats.details_model.rowCount(), 1)
         stats.reset_button.click()
-        self.assertEqual(stats.heatmap.rowCount(), len(stats.report.roles))
-        self.assertEqual(stats.heatmap.columnCount(), len(stats.report.weeks))
+        self.assertEqual(len(stats.heatmap.roles), len(stats.report.roles))
+        self.assertEqual(len(stats.heatmap.weeks), len(stats.report.weeks))
         author_row = stats.report.roles.index("agent:bot")
         active_week = next(column for column, (_, groups) in enumerate(stats.report.weeks) if groups)
-        activity_cell = stats.heatmap.item(author_row, active_week)
-        self.assertEqual(activity_cell.text(), "1")
-        self.assertIn("Bot · 1 次提交", activity_cell.toolTip())
-        QTest.mouseClick(stats.heatmap.viewport(), Qt.MouseButton.LeftButton,
-                         pos=stats.heatmap.visualItemRect(activity_cell).center())
+        self.assertEqual(stats.heatmap.count_at(author_row, active_week), 1)
+        self.assertIn("Bot · 1 次提交", stats.heatmap.cell_tooltip(author_row, active_week))
+        self.wait_for(lambda: bool(stats.heatmap._cells), "paint the commit heatmap")
+        activity_cell = stats.heatmap.cell_rect(author_row, active_week)
+        point = activity_cell.center().toPoint() - QPoint(
+            stats.heatmap.horizontalScrollBar().value(), stats.heatmap.verticalScrollBar().value())
+        QTest.mouseClick(stats.heatmap.viewport(), Qt.MouseButton.LeftButton, pos=point)
         self.assertIn("当周 · Bot", stats.detail_title.text())
         self.assertEqual(stats.details_model.rowCount(), 1)
         modules = [stats.modules.item(row).text() for row in range(stats.modules.count())]
@@ -899,15 +902,43 @@ class UserFlowTests(unittest.TestCase):
             {role: profile.role_name(role) for role in report.roles},
             {role: profile.role_color(role) for role in report.roles},
         )
-        self.assertEqual([stats.heatmap.horizontalHeaderItem(column).text() for column in range(3)],
-                         ["12-01~12-06", "12-07~12-13", "12-14~12-15"])
+        self.assertEqual([stats.heatmap.column_label(column) for column in range(3)],
+                         ["12/1", "12/7", "12/14"])
+        self.assertEqual(stats.heatmap.horizontalScrollBar().maximum(), 0)
+        self.assertLessEqual(stats.charts.sizes()[1], max(300, stats.heatmap.content_width() + 40))
         self.assertEqual(stats.trend._ranges["2026-12-07"], (date(2026, 12, 7), date(2026, 12, 13)))
-        cell = stats.heatmap.item(report.roles.index("mine"), 1)
-        self.assertIn("2026-12-07 至 2026-12-13 当周", cell.toolTip())
+        cell_row = report.roles.index("mine")
+        self.assertIn("2026-12-07 至 2026-12-13 当周", stats.heatmap.cell_tooltip(cell_row, 1))
         stats._week_selected(report.roles.index("mine"), 1)
         self.assertEqual(stats.detail_title.text(), "2026-12-07 至 2026-12-13 当周 · 我的 · 2 项")
         self.assertEqual([stats.details_model.index(row, 0).data() for row in range(2)],
                          ["2026-12-09", "2026-12-08"])
+
+    def test_heatmap_scrolls_instead_of_squeezing_many_weeks(self):
+        heatmap = CommitHeatmap()
+        heatmap.resize(320, 120)
+        heatmap.show()
+        weeks = tuple((f"2026-{month:02d}-{day:02d}", {"mine": (1,)}) for month, day in
+                      ((10, 5), (10, 12), (10, 19), (10, 26), (11, 2), (11, 9), (11, 16), (11, 23),
+                       (11, 30), (12, 7), (12, 14), (12, 21), (12, 28)))
+        roles = tuple(f"role{index}" for index in range(8))
+        heatmap.set_weeks(weeks, roles, {role: role for role in roles},
+                          {role: "#77a7ff" for role in roles}, "2026-10-05", "2027-01-03")
+        self.app.processEvents()
+        self.assertGreater(heatmap.horizontalScrollBar().maximum(), 0)
+        self.assertGreater(heatmap.verticalScrollBar().maximum(), 0)
+        self.assertEqual(heatmap.cell_rect(0, 0).width(), heatmap.cell_rect(0, 12).width())
+        picked = []
+        heatmap.selected.connect(lambda row, column: picked.append((row, column)))
+        heatmap.horizontalScrollBar().setValue(heatmap.horizontalScrollBar().maximum())
+        heatmap.verticalScrollBar().setValue(heatmap.verticalScrollBar().maximum())
+        self.app.processEvents()
+        target = heatmap.cell_rect(7, 12)
+        point = target.center().toPoint() - QPoint(heatmap.horizontalScrollBar().value(),
+                                                   heatmap.verticalScrollBar().value())
+        QTest.mouseClick(heatmap.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        self.assertEqual(picked, [(7, 12)])
+        heatmap.deleteLater()
 
     def test_head_is_marked_and_can_be_located_when_other_branch_is_first(self):
         old = commit("a", "older version")

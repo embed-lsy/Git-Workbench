@@ -1,8 +1,8 @@
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRectF, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPointF, QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QListWidget, QSplitter,
-    QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QAbstractScrollArea, QComboBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QListWidget,
+    QSplitter, QTableView, QVBoxLayout, QWidget,
 )
 
 from .collaboration import module_name, week_bounds
@@ -10,10 +10,8 @@ from .motion import PageReveal
 from .widgets import button, label, panel, section_title
 
 
-def _short_week_range(first, last):
-    if first == last:
-        return first.strftime("%m-%d")
-    return f"{first.strftime('%m-%d')}~{last.strftime('%m-%d')}"
+def _compact_date(day):
+    return f"{day.month}/{day.day}"
 
 
 def _long_week_range(first, last):
@@ -51,6 +49,7 @@ class CommitTrend(QWidget):
     def paintEvent(self, event):
         self._bars.clear()
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         largest = max((sum(map(len, groups.values())) for _, groups in self.weeks), default=0)
         if not largest:
             painter.setPen(QColor("#a7a7a7"))
@@ -62,7 +61,7 @@ class CommitTrend(QWidget):
         bar_width = min(32, slot * 0.68)
         for step in range(5):
             y = graph.bottom() - graph.height() * step / 4
-            painter.setPen(QColor("#383838"))
+            painter.setPen(QColor(187, 202, 239, 24))
             painter.drawLine(int(graph.left()), int(y), int(graph.right()), int(y))
             painter.setPen(QColor("#a7a7a7"))
             painter.drawText(QRectF(0, y - 8, 34, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
@@ -70,26 +69,33 @@ class CommitTrend(QWidget):
         label_step = max(1, int(44 / max(slot, 1)) + 1)
         for index, (week, groups) in enumerate(self.weeks):
             x = graph.left() + (index + 0.5) * slot
+            segments = []
             y = graph.bottom()
             for role in self.roles:
                 count = len(groups.get(role, ()))
                 if count:
                     height = count * graph.height() / scale
                     block = QRectF(x - bar_width / 2, y - height, bar_width, height)
-                    painter.fillRect(block, QColor(self.colors[role]))
+                    segments.append((block, role))
                     self._bars.append((block, week, role, count))
                     y -= height
+            if segments:
+                stack = QRectF(x - bar_width / 2, y, bar_width, graph.bottom() - y)
+                outline = QPainterPath()
+                outline.addRoundedRect(stack, 4, 4)
+                painter.save()
+                painter.setClipPath(outline)
+                for block, role in segments:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(self.colors[role]))
+                    # Slight overlap hides antialiasing seams between adjacent segments.
+                    painter.drawRect(block.adjusted(0, 0, 0, 0.6))
+                painter.restore()
             if index % label_step == 0:
-                first, last = self._ranges[week]
+                first, _ = self._ranges[week]
                 painter.setPen(QColor("#a7a7a7"))
-                if first == last:
-                    painter.drawText(QRectF(x - 28, graph.bottom() + 3, 56, 28),
-                                     Qt.AlignmentFlag.AlignCenter, _short_week_range(first, last))
-                else:
-                    painter.drawText(QRectF(x - 28, graph.bottom() + 3, 56, 14),
-                                     Qt.AlignmentFlag.AlignCenter, first.strftime("%m-%d"))
-                    painter.drawText(QRectF(x - 28, graph.bottom() + 17, 56, 14),
-                                     Qt.AlignmentFlag.AlignCenter, "~" + last.strftime("%m-%d"))
+                painter.drawText(QRectF(x - 28, graph.bottom() + 3, 56, 16),
+                                 Qt.AlignmentFlag.AlignCenter, _compact_date(first))
 
     def _at(self, point):
         return next(((week, role, count) for rect, week, role, count in self._bars if rect.contains(point)), None)
@@ -109,6 +115,235 @@ class CommitTrend(QWidget):
         if event.button() == Qt.MouseButton.LeftButton and bar:
             self.selected.emit(bar[0], bar[1])
         super().mousePressEvent(event)
+
+
+class CommitHeatmap(QAbstractScrollArea):
+    """Scrollable rounded-block heatmap: fixed-size cells, one column per week, shared depth scale."""
+
+    selected = Signal(int, int)
+
+    _LEVELS = (0.16, 0.34, 0.55, 0.78, 1.0)
+    _EMPTY = QColor(190, 209, 255, 12)
+    _MONO = "#77a7ff"
+    _TEXT = QColor("#a7a7a7")
+    _ACCENT = QColor("#70affe")
+    _SPACING = 3
+    _SLOT_W = 46
+    _SLOT_H = 26
+    _HEADER_H = 18
+    _LEGEND_H = 22
+
+    def __init__(self):
+        super().__init__()
+        self.weeks = ()
+        self.roles = ()
+        self.names = {}
+        self.colors = {}
+        self.palette_mode = "role"
+        self._ranges = {}
+        self._peak = 1
+        self._cells = []
+        self._hover = None
+        self._picked = None
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setAutoFillBackground(False)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.viewport().setMouseTracking(True)
+        self.viewport().setAutoFillBackground(False)
+        self.setAccessibleName("每周提交热力图")
+        self.setMinimumSize(280, 96)
+        for bar in (self.horizontalScrollBar(), self.verticalScrollBar()):
+            bar.valueChanged.connect(lambda _: self.viewport().update())
+
+    def _metrics(self):
+        metrics = self.fontMetrics()
+        label_w = min(96, max((metrics.horizontalAdvance(self.names.get(role, role))
+                               for role in self.roles), default=0) + 14)
+        return (label_w, label_w + len(self.weeks) * self._SLOT_W,
+                self._HEADER_H + len(self.roles) * self._SLOT_H)
+
+    def _sync_bars(self):
+        _, content_w, content_h = self._metrics()
+        view = self.viewport()
+        graph_h = max(0, view.height() - self._LEGEND_H)
+        hbar, vbar = self.horizontalScrollBar(), self.verticalScrollBar()
+        hbar.setRange(0, max(0, content_w - view.width()))
+        hbar.setSingleStep(self._SLOT_W)
+        hbar.setPageStep(view.width())
+        vbar.setRange(0, max(0, content_h - graph_h))
+        vbar.setSingleStep(self._SLOT_H)
+        vbar.setPageStep(graph_h)
+        view.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_bars()
+
+    def set_palette_mode(self, mode):
+        if mode in ("role", "mono") and mode != self.palette_mode:
+            self.palette_mode = mode
+            self.viewport().update()
+
+    def set_weeks(self, weeks, roles=(), names=None, colors=None, start="", end=""):
+        self.weeks = weeks
+        self.roles = roles
+        self.names = names or {}
+        self.colors = colors or {}
+        self._ranges = {week: week_bounds(week, start, end) for week, _ in weeks}
+        self._peak = max((len(entries) for _, groups in weeks for entries in groups.values()), default=1) or 1
+        self._cells = []
+        self._hover = None
+        self._picked = None
+        self.viewport().setToolTip("")
+        self.viewport().unsetCursor()
+        self.horizontalScrollBar().setValue(0)
+        self.verticalScrollBar().setValue(0)
+        self._sync_bars()
+
+    def count_at(self, row, column):
+        if 0 <= row < len(self.roles) and 0 <= column < len(self.weeks):
+            return len(self.weeks[column][1].get(self.roles[row], ()))
+        return 0
+
+    def column_label(self, column):
+        first, _ = self._ranges[self.weeks[column][0]]
+        return _compact_date(first)
+
+    def cell_tooltip(self, row, column):
+        first, last = self._ranges[self.weeks[column][0]]
+        name = self.names.get(self.roles[row], self.roles[row])
+        return f"{_long_week_range(first, last)} 当周 · {name} · {self.count_at(row, column)} 次提交"
+
+    def cell_rect(self, row, column):
+        """Cell geometry in content coordinates (before scroll offsets)."""
+        return next((rect for rect, r, c in self._cells if (r, c) == (row, column)), QRectF())
+
+    def content_width(self):
+        return self._metrics()[1]
+
+    def _content_point(self, point):
+        return QPointF(point.x() + self.horizontalScrollBar().value(),
+                       point.y() + self.verticalScrollBar().value())
+
+    def viewportEvent(self, event):
+        kind = event.type()
+        if kind == QEvent.Type.Paint:
+            self._paint()
+            return True
+        if kind == QEvent.Type.MouseMove:
+            cell = self._cell_at(self._content_point(event.position()))
+            if cell != self._hover:
+                self._hover = cell
+                self.viewport().update()
+            if cell:
+                self.viewport().setToolTip(self.cell_tooltip(*cell))
+                self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.viewport().setToolTip("")
+                self.viewport().unsetCursor()
+            return True
+        if kind == QEvent.Type.MouseButtonPress:
+            if event.button() == Qt.MouseButton.LeftButton:
+                cell = self._cell_at(self._content_point(event.position()))
+                if cell:
+                    self._picked = cell
+                    self.viewport().update()
+                    self.selected.emit(*cell)
+            return True
+        if kind == QEvent.Type.Leave:
+            if self._hover is not None:
+                self._hover = None
+                self.viewport().update()
+            return True
+        return super().viewportEvent(event)
+
+    def _paint(self):
+        view = self.viewport()
+        painter = QPainter(view)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        metrics = painter.fontMetrics()
+        if not self.weeks or not self.roles:
+            painter.setPen(self._TEXT)
+            painter.drawText(view.rect(), Qt.AlignmentFlag.AlignCenter, "所选范围没有普通提交")
+            return
+        label_w, _, _ = self._metrics()
+        graph_h = max(0, view.height() - self._LEGEND_H)
+        painter.save()
+        painter.setClipRect(0, 0, view.width(), graph_h)
+        painter.translate(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        self._cells = []
+        painter.setPen(self._TEXT)
+        for column in range(len(self.weeks)):
+            x = label_w + column * self._SLOT_W
+            painter.drawText(QRectF(x, 1, self._SLOT_W, self._HEADER_H - 3),
+                             Qt.AlignmentFlag.AlignCenter, self.column_label(column))
+        for row, role in enumerate(self.roles):
+            y = self._HEADER_H + row * self._SLOT_H
+            name = self.names.get(role, role)
+            painter.setPen(self._TEXT)
+            painter.drawText(QRectF(0, y, label_w - 9, self._SLOT_H),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                             metrics.elidedText(name, Qt.TextElideMode.ElideRight, label_w - 9))
+            base = QColor(self._MONO) if self.palette_mode == "mono" else QColor(self.colors[role])
+            for column in range(len(self.weeks)):
+                rect = QRectF(label_w + column * self._SLOT_W + self._SPACING / 2,
+                              y + self._SPACING / 2,
+                              self._SLOT_W - self._SPACING, self._SLOT_H - self._SPACING)
+                self._cells.append((rect, row, column))
+                count = self.count_at(row, column)
+                radius = min(5.0, rect.width() / 2, rect.height() / 2)
+                if count:
+                    fraction = count / self._peak
+                    level = next(step for step in self._LEVELS if fraction <= step or step == self._LEVELS[-1])
+                    fill = QColor(base)
+                    fill.setAlpha(round(level * 255))
+                else:
+                    fill = QColor(self._EMPTY)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(fill)
+                painter.drawRoundedRect(rect, radius, radius)
+                if self._hover == (row, column):
+                    painter.setBrush(QColor(255, 255, 255, 26))
+                    painter.drawRoundedRect(rect, radius, radius)
+                if self._picked == (row, column):
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    pen = QPen(self._ACCENT)
+                    pen.setWidthF(1.4)
+                    painter.setPen(pen)
+                    painter.drawRoundedRect(rect.adjusted(0.7, 0.7, -0.7, -0.7), radius, radius)
+        painter.restore()
+        self._paint_legend(painter, metrics)
+
+    def _paint_legend(self, painter, metrics):
+        size = 11
+        gap = 4
+        swatches = len(self._LEVELS) + 1
+        text_less = "少"
+        text_more = "多"
+        width = (metrics.horizontalAdvance(text_less) + metrics.horizontalAdvance(text_more)
+                 + swatches * size + (swatches + 1) * gap)
+        x = self.viewport().width() - width
+        y = self.viewport().height() - size - 5
+        painter.setPen(self._TEXT)
+        painter.drawText(QRectF(x, y - 2, metrics.horizontalAdvance(text_less), size + 4),
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text_less)
+        x += metrics.horizontalAdvance(text_less) + gap
+        base = QColor(self._MONO)
+        for index in range(swatches):
+            fill = QColor(self._EMPTY) if index == 0 else QColor(base)
+            if index:
+                fill.setAlpha(round(self._LEVELS[index - 1] * 255))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(QRectF(x, y, size, size), 3, 3)
+            x += size + gap
+        painter.setPen(self._TEXT)
+        painter.drawText(QRectF(x, y - 2, metrics.horizontalAdvance(text_more), size + 4),
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text_more)
+
+    def _cell_at(self, point):
+        return next(((row, column) for rect, row, column in self._cells if rect.contains(point)), None)
 
 
 class ActivityTable(QAbstractTableModel):
@@ -207,7 +442,8 @@ class StatisticsPage(QWidget):
 
         body = QSplitter(Qt.Orientation.Vertical)
         body.setChildrenCollapsible(False)
-        charts = QSplitter(Qt.Orientation.Horizontal)
+        self.charts = QSplitter(Qt.Orientation.Horizontal)
+        charts = self.charts
         charts.setChildrenCollapsible(False)
         trend_panel, content = panel(margins=(7, 5, 7, 5), spacing=3)
         content.addWidget(section_title("每周提交趋势", "statistics"))
@@ -217,18 +453,17 @@ class StatisticsPage(QWidget):
         charts.addWidget(trend_panel)
 
         heatmap_panel, content = panel(margins=(7, 5, 7, 5), spacing=3)
-        content.addWidget(section_title("每周提交热力图", "statistics"))
-        self.heatmap = QTableWidget()
-        self.heatmap.setObjectName("commitHeatmap")
-        self.heatmap.setAccessibleName("每周提交热力图")
-        self.heatmap.setCornerButtonEnabled(False)
-        self.heatmap.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.heatmap.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.heatmap.horizontalHeader().setMinimumSectionSize(84)
-        self.heatmap.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.heatmap.verticalHeader().setDefaultSectionSize(24)
-        self.heatmap.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        self.heatmap.cellClicked.connect(self._week_selected)
+        heatmap_header = QHBoxLayout()
+        heatmap_header.setSpacing(6)
+        heatmap_header.addWidget(section_title("每周提交热力图", "statistics"), 1)
+        self.heatmap_mode = button("单色阶", self._toggle_heatmap_palette)
+        self.heatmap_mode.setObjectName("toolbarButton")
+        self.heatmap_mode.setCheckable(True)
+        self.heatmap_mode.setToolTip("在角色配色与单色阶之间切换，深浅刻度始终全表统一")
+        heatmap_header.addWidget(self.heatmap_mode)
+        content.addLayout(heatmap_header)
+        self.heatmap = CommitHeatmap()
+        self.heatmap.selected.connect(self._week_selected)
         content.addWidget(self.heatmap, 1)
         charts.addWidget(heatmap_panel)
         charts.setSizes([380, 620])
@@ -313,28 +548,23 @@ class StatisticsPage(QWidget):
         self.details_model.names = names
         self.details_model.colors = colors
 
+    def _fit_charts(self):
+        """Give the heatmap only the width its content needs, leaving the rest to the trend chart."""
+        total = self.charts.width() or 1000
+        if not self.heatmap.weeks:
+            self.charts.setSizes([380, 620])
+            return
+        content = self.heatmap.content_width() + 26
+        heatmap_width = min(max(content, 300), round(total * 0.62))
+        self.charts.setSizes([total - heatmap_width, heatmap_width])
+
+    def _toggle_heatmap_palette(self, checked):
+        self.heatmap_mode.setText("角色色" if checked else "单色阶")
+        self.heatmap.set_palette_mode("mono" if checked else "role")
+
     def _show_heatmap(self, weeks, roles, names, colors, start="", end=""):
-        self.heatmap.clear()
-        self.heatmap.setRowCount(len(roles))
-        self.heatmap.setColumnCount(len(weeks))
-        ranges = {week: week_bounds(week, start, end) for week, _ in weeks}
-        self.heatmap.setHorizontalHeaderLabels([_short_week_range(*ranges[week]) for week, _ in weeks])
-        self.heatmap.setVerticalHeaderLabels([names.get(role, role) for role in roles])
-        peak = max((len(entries) for _, groups in weeks for entries in groups.values()), default=1)
-        for row, role in enumerate(roles):
-            hue = QColor(colors[role])
-            channels = (hue.red(), hue.green(), hue.blue())
-            name = names.get(role, role)
-            for column, (week, groups) in enumerate(weeks):
-                count = len(groups.get(role, ()))
-                item = QTableWidgetItem(str(count))
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                first, last = ranges[week]
-                item.setToolTip(f"{_long_week_range(first, last)} 当周 · {name} · {count} 次提交")
-                if count:
-                    fraction = 0.18 + 0.37 * count / peak
-                    item.setBackground(QColor(*(round(32 + (channel - 32) * fraction) for channel in channels)))
-                self.heatmap.setItem(row, column, item)
+        self.heatmap.set_weeks(weeks, roles, names, colors, start, end)
+        self._fit_charts()
 
     def clear(self, status):
         self.report = None
@@ -343,8 +573,10 @@ class StatisticsPage(QWidget):
         for number in self.numbers.values():
             number.setText("—")
         self.trend.set_weeks(())
-        self.heatmap.setRowCount(0)
-        self.heatmap.setColumnCount(0)
+        self.heatmap.set_weeks(())
+        self._fit_charts()
+        self.heatmap_mode.setChecked(False)
+        self._toggle_heatmap_palette(False)
         self.modules.clear()
         self._show_all()
 
