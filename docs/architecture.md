@@ -10,6 +10,7 @@ git_workbench/
   ui.py                主窗口、页面导航、任务调度和自动刷新
   gitrepo.py           Git 启动环境、数据模型和读写操作
   collaboration.py     Agent 配置、作者归类和统计聚合
+  report.py            审计报告和归类表导出
   committing.py        窗口和命令行共用的提交归属规则
   claims.py            主工作区按文件登记、哈希校验和分支隔离
   worktrees.py         worktree 创建、分配、清理、状态和冲突检测
@@ -42,7 +43,7 @@ docs/                  使用、开发、架构、验收和发布文档
 
 `ui.py` 中的 `Workbench` 负责组织资源管理器、源代码管理、分支与历史、统计、远程和设置页面。源代码管理侧边栏包含可折叠的“任务与工作区”区域，列出主工作区和全部独立 worktree。
 
-界面通过多个 `QThreadPool` 执行打开仓库、状态读取、任务状态、远程操作、统计读取和音效播放等任务，避免阻塞界面线程。当前工作区每 1.5 秒刷新一次，其他 worktree 约每 5 秒刷新一次，切换工作区和手动刷新会立即更新。
+界面通过多个 `QThreadPool` 执行打开仓库、状态读取、任务状态、远程操作、统计读取和音效播放等任务，避免阻塞界面线程。当前工作区每 1.5 秒刷新一次，其他 worktree 约每 5 秒刷新一次，切换工作区和手动刷新会立即更新。顶部 **暂停刷新** 暂停自动刷新，窗口失去激活时工作区和任务刷新按时间门限降频（约 6 秒和 15 秒），重新激活后立即补刷；手动刷新不受暂停影响。
 
 Git 写操作会携带预期的 HEAD 或工作区状态。执行前若检测到仓库已经变化，操作会被拒绝，避免覆盖并发修改。
 
@@ -60,15 +61,18 @@ Git 写操作会携带预期的 HEAD 或工作区状态。执行前若检测到�
 
 ## 协作者与统计
 
-`collaboration.py` 定义 `Agent`、`Collaborators`、`ActivityEntry` 和 `ActivityReport`。协作者归类按以下顺序决定。
+`collaboration.py` 定义 `Agent`、`Collaborators`、`ActivityEntry` 和 `ActivityReport`。协作者归类按以下顺序决定，完整规范见 [归属元数据规范](attribution.md)。
 
 1. 当前项目保存的手动归类。
-2. 提交说明中的结构化 `Agent: <id>` 标记。ID 不存在或出现多个有效 ID 时直接归为“待归类”。
-3. 旧提交中的文字标记。多个旧标记同时出现时，只有末尾唯一标记可以确定作者。
-4. 提交作者邮箱与本人或 Agent 正式邮箱、历史别名的匹配关系。
-5. 无法确定时归为“其他”或“待归类”。
+2. `Assisted-by` trailer：按显示名或历史别名匹配 Agent，支持多行共同提交；任一名称无法唯一匹配或指向多个不同 Agent 时保留匹配结果或归为“待归类”。
+3. 旧 `Agent: <id>` 标记。ID 不存在或出现多个有效 ID 时归为“待归类”。
+4. 旧提交中的文字标记。多个旧标记同时出现时，只有末尾唯一标记可以确定作者。
+5. 提交作者邮箱与本人或 Agent 正式邮箱、历史别名的匹配关系。
+6. 无法确定时归为“其他”或“待归类”。
 
-每个 Agent 有一个正式邮箱，旧配置中的其他邮箱作为历史别名继续参与识别。新提交只写结构化 `Agent: <id>`。共享协作者名单保存在应用级设置中，切换项目时继续使用。每个项目只保存自己的手动归类，项目标识使用规范化路径的 SHA-256 摘要，避免在设置键中直接暴露路径。
+每个 Agent 有稳定 ID、唯一显示名、一个正式邮箱和历史标记；旧配置中的其他邮箱和改名前的显示名作为历史别名继续参与识别。多个 Agent 可以共用同一正式邮箱，按邮箱匹配到多个 Agent 时归为待归类。新提交只写 `Assisted-by: <显示名>:<模型>`，author 和 committer 保持真人。共享协作者名单保存在应用级设置中，切换项目时继续使用。每个项目只保存自己的手动归类，项目标识使用规范化路径的 SHA-256 摘要，避免在设置键中直接暴露路径。
+
+`ActivityEntry` 保存主角色、全部参与角色和未标记标记。多行 `Assisted-by` 在周、模块和合计中各参与 Agent 各计 1 次，并计入 `shared_commits`。`report.py` 从 `ActivityReport` 生成审计报告数据，渲染 Markdown 并写出 JSON/Markdown 两份文件，同时负责本机归类表的导出和导入校验。
 
 ## 文件登记、提交和 worktree
 
@@ -76,9 +80,9 @@ Git 写操作会携带预期的 HEAD 或工作区状态。执行前若检测到�
 
 主工作区允许不同 Agent 分别登记文件，一个文件只能属于一个 Agent。登记记录工作区、分支、文件是否存在和内容 SHA-256。文件变化、删除状态变化或不再产生差异时登记自动失效。登记按分支保留，切换分支后原登记暂不生效。
 
-`committing.py` 是窗口和 `git workbench commit` 共用的归属入口。独立 worktree 自动使用所属 Agent。主工作区中，选中文件全部属于同一个 Agent 时自动写入标记；混有多个 Agent 或未登记内容时拒绝自动归属。只有未登记文件时按用户本人提交。提交成功后清除已提交文件的登记。
+`committing.py` 是窗口和 `git workbench commit` 共用的归属入口。独立 worktree 自动使用所属 Agent。主工作区中，选中文件全部属于同一个 Agent 时自动写入 `Assisted-by` 标记；混有多个 Agent 或未登记内容时拒绝自动归属。只有未登记文件时按用户本人提交。提交成功后清除已提交文件的登记。提交不传 `--author`，author 和 committer 都是 Git 当前配置的真人身份。
 
-`worktrees.py` 管理同级目录中的独立 worktree。每个 worktree 只分配给一个 Agent 并记录一个完整模块，本地 `user.name` 和 `user.email` 写入该 Agent 的配置。外部创建的 worktree 会显示为未分配。清理默认要求工作区干净且分支已合入主工作区，强制清理需要用户再次确认。
+`worktrees.py` 管理同级目录中的独立 worktree。每个 worktree 只分配给一个 Agent 并记录一个完整模块，归属信息保存在仓库公共 Git 目录的本地状态中，不再写入 worktree 的 Git `user.name` 和 `user.email`。Agent 通过 `git workbench collaborators --json --current` 读取当前 worktree 的归属。外部创建的 worktree 会显示为未分配。清理默认要求工作区干净且分支已合入主工作区，强制清理需要用户再次确认。
 
 任务状态包含分支、路径、改动、领先落后、最近提交和待提交登记。冲突提醒按共同基线比较各任务的分支改动，再合并各自未提交路径，发现路径重叠时只提示，不阻止 Git 操作。
 
@@ -94,7 +98,7 @@ Qt 在 Windows 上使用当前用户配置存储这些数据。仓库级 worktre
 
 ## 控制台入口
 
-发行包同时包含窗口程序 `GitWorkbench.exe` 和控制台程序 `git-workbench.exe`。控制台程序与窗口程序共用协作者配置和归属规则，提供 `collaborators`、`claim` 和 `commit` 子命令。`git workbench` 由 Git 自动调用 PATH 中同名的 `git-workbench` 程序。
+发行包同时包含窗口程序 `GitWorkbench.exe` 和控制台程序 `git-workbench.exe`。控制台程序与窗口程序共用协作者配置和归属规则，提供 `collaborators`（含 `--current`）、`claim`、`commit`（含 `--model`）和 `report` 子命令。`git workbench` 由 Git 自动调用 PATH 中同名的 `git-workbench` 程序。
 
 ## 界面与动效
 

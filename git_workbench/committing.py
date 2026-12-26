@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .claims import ClaimStore
-from .collaboration import Agent, Collaborators, append_agent_trailer
+from .collaboration import Agent, Collaborators, append_assisted_by
 from .gitrepo import FileChange, GitFailure, Repository
 from .worktrees import metadata_for
 
@@ -24,8 +24,6 @@ def commit_context(repo: Repository, profile: Collaborators,
                       if item.id.casefold() == metadata.agent_id.casefold()), None)
         if agent is None:
             return CommitContext(error=f"worktree 所属 Agent「{metadata.agent_id}」已不在协作者名单中。")
-        if not agent.primary_email:
-            return CommitContext(error=f"Agent「{agent.name}」缺少正式邮箱。")
         return CommitContext(agent=agent, automatic=True)
     store = ClaimStore(repo, profile)
     resolution = store.resolution(changes)
@@ -40,11 +38,11 @@ def commit_context(repo: Repository, profile: Collaborators,
     return CommitContext(pending=store.pending_summary())
 
 
-def attributed_message(message: str, agent: Agent | None) -> str:
+def attributed_message(message: str, agent: Agent | None, model: str = "") -> str:
     if agent is None:
         return message
     try:
-        return append_agent_trailer(message, agent.id)
+        return append_assisted_by(message, agent.name, model, legacy_id=agent.id)
     except ValueError as error:
         raise GitFailure(str(error)) from error
 

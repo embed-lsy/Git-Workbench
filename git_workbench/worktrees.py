@@ -213,28 +213,12 @@ def _git_value(path: Path, *args: str) -> str:
     return _run(path, *args, purpose="无法读取 worktree 状态。").stdout.strip()
 
 
-def _configure_identity(path: Path, agent: Agent) -> None:
-    if not agent.primary_email:
-        raise GitFailure(f"Agent「{agent.name}」还没有正式邮箱，无法写入 worktree 身份。")
-    _run(path, "config", "--local", "user.name", agent.name, write=True, purpose="无法保存 worktree 作者姓名。")
-    _run(path, "config", "--local", "user.email", agent.primary_email, write=True,
-         purpose="无法保存 worktree 作者邮箱。")
-
-
-def _clear_identity(path: Path) -> None:
-    for key in ("user.name", "user.email"):
-        _run(path, "config", "--local", "--unset-all", key, allowed=(0, 5), write=True,
-             purpose="无法恢复 worktree 的默认 Git 身份。")
-
-
 def create_worktree(repo: Repository, profile: Collaborators, agent_id: str, module: str,
                     baseline: str = "") -> Path:
     agent = _find_agent(profile, agent_id)
     module = module.strip()
     if not module:
         raise GitFailure("请填写模块名称。")
-    if not agent.primary_email:
-        raise GitFailure(f"Agent「{agent.name}」还没有正式邮箱，请先在协作者设置中填写。")
     rows = list_raw_worktrees(repo)
     if not rows or not rows[0].head:
         raise GitFailure("请先在主工作区创建第一次提交。")
@@ -262,7 +246,6 @@ def create_worktree(repo: Repository, profile: Collaborators, agent_id: str, mod
     _run(main.path, "worktree", "add", "-b", branch, str(path), base_oid, write=True,
          purpose=f"无法创建 worktree {path.name}。")
     try:
-        _configure_identity(path, agent)
         record = WorktreeMetadata(agent.id, module, branch, baseline_ref, base_oid, time.time_ns())
 
         def save(data: dict) -> None:
@@ -458,7 +441,6 @@ def assign_worktree(repo: Repository, profile: Collaborators, path: str | Path, 
         ahead, _ = _ahead_behind(target, old.baseline_ref, old.baseline_oid, raw.head)
         if ahead:
             raise GitFailure("这个 worktree 已经有新增提交，不能改派给其他 Agent。")
-    _configure_identity(target, agent)
     record = WorktreeMetadata(
         agent.id, module, raw.branch or (old.branch if old else ""),
         old.baseline_ref if old else "", old.baseline_oid if old else raw.head,
@@ -498,28 +480,12 @@ def cleanup_worktree(repo: Repository, path: str | Path, *, force: bool = False)
     update_state(repo, save)
 
 
-def sync_identities(repo: Repository, profile: Collaborators) -> None:
-    agents = {agent.id.casefold(): agent for agent in profile.agents}
-    for key, meta in metadata_map(repo).items():
-        if not meta.agent_id:
-            continue
-        agent = agents.get(meta.agent_id.casefold())
-        if agent is None:
-            continue
-        path = Path(key)
-        if path.exists():
-            _configure_identity(path, agent)
-
-
 def remove_agent_assignments(repo: Repository, agent_id: str) -> int:
     changed = 0
     agents = metadata_map(repo)
     for key, meta in agents.items():
         if meta.agent_id.casefold() != agent_id.casefold():
             continue
-        path = Path(key)
-        if path.exists():
-            _clear_identity(path)
         changed += 1
 
     def save(data: dict) -> None:

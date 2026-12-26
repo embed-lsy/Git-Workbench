@@ -124,6 +124,14 @@ class ActivityTable(QAbstractTableModel):
         self.entries, self.module = entries, module
         self.endResetModel()
 
+    def role_text(self, entry):
+        text = " + ".join(self.names.get(role, role) for role in entry.roles)
+        if entry.shared:
+            text += "（共同提交）"
+        if entry.unmarked:
+            text += "（未标记）"
+        return text
+
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.entries)
 
@@ -149,7 +157,8 @@ class ActivityTable(QAbstractTableModel):
         if column == 0:
             return commit.date
         if column == 1:
-            return commit.author if role == Qt.ItemDataRole.ToolTipRole else self.names.get(author, author)
+            text = self.role_text(entry)
+            return f"{commit.author} · {text}" if role == Qt.ItemDataRole.ToolTipRole else text
         if column == 2:
             return f"{commit.oid[:8]} · {commit.subject}"
         files = tuple(path for path in activity.files if not self.module or module_name(path) == self.module)
@@ -161,6 +170,7 @@ class ActivityTable(QAbstractTableModel):
 class StatisticsPage(QWidget):
     filters_changed = Signal()
     commit_requested = Signal(object)
+    export_requested = Signal()
 
     def __init__(self):
         super().__init__()
@@ -243,9 +253,13 @@ class StatisticsPage(QWidget):
         actions = QHBoxLayout()
         self.detail_title = label("提交明细", "quiet")
         actions.addWidget(self.detail_title, 1)
+        self.unmarked_button = button("未标记", self._show_unmarked, icon_name="warning")
+        self.unmarked_button.setToolTip("只看没有 Assisted-by / 旧 Agent 标记或本地归类、且不是本人邮箱确认的普通提交")
         self.merge_button = button("合并提交", self._show_merges, icon_name="merge")
         self.reset_button = button("全部普通提交", self._show_all, icon_name="history")
-        for control in (self.merge_button, self.reset_button):
+        self.export_button = button("导出报告…", self._request_export, icon_name="details")
+        self.export_button.setToolTip("导出审计报告（JSON 与 Markdown）")
+        for control in (self.unmarked_button, self.merge_button, self.reset_button, self.export_button):
             control.setObjectName("toolbarButton")
             actions.addWidget(control)
         change_grid.addLayout(actions, 0, 1)
@@ -346,8 +360,14 @@ class StatisticsPage(QWidget):
         self.report = report
         roles = report.roles
         self._set_roles(roles, names, colors)
-        self.status.setText(f"共同改动 {report.shared_files} 个文件")
-        self.status.setToolTip("所选日期、分支范围内，自己和 Agent 都改动过的路径数。")
+        total = len(report.ordinary)
+        ratio = round(report.unmarked * 100 / total) if total else 0
+        self.status.setText(f"共同改动 {report.shared_files} 个文件 · 未标记 {report.unmarked}（{ratio}%）")
+        self.status.setToolTip(
+            "共同改动：所选日期、分支范围内，自己和 Agent 都改动过的路径数。\n"
+            "未标记：没有有效 Assisted-by 或旧 Agent 标记、也没有本地归类，且不是本人邮箱确认的普通提交；"
+            "比例按普通提交数计算。"
+        )
         for role in roles:
             self.numbers[role].setText(str(report.totals[role]))
         self.trend.set_weeks(report.weeks, roles, names, colors, start=report.start, end=report.end)
@@ -367,13 +387,26 @@ class StatisticsPage(QWidget):
 
     def _show_all(self):
         self._show_entries("普通提交", self.report.ordinary if self.report else ())
+        unmarked = self.report.unmarked if self.report else 0
+        self.unmarked_button.setEnabled(bool(self.report and unmarked))
+        self.unmarked_button.setText(f"未标记 {unmarked}" if self.report else "未标记")
         self.merge_button.setEnabled(bool(self.report and self.report.merges))
         self.merge_button.setText(f"合并提交 {len(self.report.merges)}" if self.report else "合并提交")
         self.reset_button.setEnabled(bool(self.report))
+        self.export_button.setEnabled(bool(self.report))
+
+    def _show_unmarked(self):
+        if self.report:
+            entries = tuple(entry for entry in self.report.ordinary if entry.unmarked)
+            self._show_entries("未标记", entries)
 
     def _show_merges(self):
         if self.report:
             self._show_entries("合并提交", self.report.merges)
+
+    def _request_export(self):
+        if self.report:
+            self.export_requested.emit()
 
     def _week_selected(self, row, column):
         if not self.report:
@@ -393,8 +426,14 @@ class StatisticsPage(QWidget):
         if not self.report or row < 0:
             return
         name, groups = self.report.modules[row]
-        entries = tuple(entry for rows in groups.values() for entry in rows)
-        self._show_entries(name, entries, name)
+        seen, entries = set(), []
+        for rows in groups.values():
+            for entry in rows:
+                oid = entry.activity.commit.oid
+                if oid not in seen:
+                    seen.add(oid)
+                    entries.append(entry)
+        self._show_entries(name, tuple(entries), name)
 
     def _open_entry(self, index):
         self.commit_requested.emit(self.details_model.entries[index.row()].activity.commit)

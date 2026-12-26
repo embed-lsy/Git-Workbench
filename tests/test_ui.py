@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import time
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import (
 from git_workbench.collaboration import Agent, Collaborators, activity_report, email_set
 from git_workbench.gitrepo import _run
 from git_workbench.gitrepo import (
-    Branch, Commit, CommitActivity, CommitAuthor, CommitFile, FileChange, GitFailure, GitResult, Head, NotRepository, PullContext, PullRequest,
+    Branch, Commit, CommitActivity, CommitFile, FileChange, GitFailure, GitResult, Head, NotRepository, PullContext, PullRequest,
     PushContext, PushRequest, Remote, Repository, RestorePlan, Snapshot, WorkState,
 )
 from git_workbench.recent_projects import RecentProjects
@@ -472,7 +473,7 @@ class UserFlowTests(unittest.TestCase):
         with patch.object(QDialog, "exec", new=choose_current_author):
             QTest.mouseClick(self.window.commit_button, Qt.MouseButton.LeftButton)
         self.wait_for(lambda: self.window.data.history[0] == committed, "commit button refresh")
-        self.repo.commit_selected.assert_called_once_with((path,), committed.subject, initial, author=None)
+        self.repo.commit_selected.assert_called_once_with((path,), committed.subject, initial)
 
         self.show_state("agent/driver", (committed, baseline), (change,), "+agent edit")
         self.wait_for(lambda: self.window.head_badge.text() == "agent/driver · HEAD bbbbbbbb" and
@@ -535,7 +536,7 @@ class UserFlowTests(unittest.TestCase):
         self.window.files.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
         self.window.message.setPlainText("Review driver module")
 
-        def try_submit_without_an_author(dialog):
+        def try_submit_without_a_choice(dialog):
             self.assertFalse(dialog.mine.isChecked())
             self.assertFalse(dialog.agent.isChecked())
             self.assertFalse(dialog.confirm.isEnabled())
@@ -543,63 +544,53 @@ class UserFlowTests(unittest.TestCase):
             self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
             return QDialog.DialogCode.Accepted
 
-        with patch.object(QDialog, "exec", new=try_submit_without_an_author):
+        with patch.object(QDialog, "exec", new=try_submit_without_a_choice):
             self.window.commit_button.click()
         self.repo.commit_selected.assert_not_called()
         self.assertEqual(self.window.checked, {path})
         self.assertEqual(self.window.message.toPlainText(), "Review driver module")
 
-        marked_profile = self.window.collaborators
-        unmarked = replace(marked_profile.agents[1], marker="")
-        self.window._save_collaborators(replace(marked_profile, agents=(marked_profile.agents[0], unmarked)))
         confirmation = []
 
-        def check_optional_marker(dialog):
+        def choose_agent(dialog):
             dialog.agent.click()
+            self.assertEqual(dialog.agent_picker.currentIndex(), -1)
+            self.assertFalse(dialog.confirm.isEnabled())
+            dialog.agent_picker.setCurrentIndex(dialog.agent_picker.findData("chatgpt"))
+            self.assertEqual(dialog.agent_picker.currentText(), "ChatGPT")
+            self.assertTrue(dialog.confirm.isEnabled())
             dialog.agent_picker.setCurrentIndex(dialog.agent_picker.findData("zcode"))
-            dialog.agent_email.setCurrentIndex(dialog.agent_email.findText("zcode@example.test"))
+            self.assertEqual(dialog.agent_picker.currentText(), "ZCode")
+            self.assertEqual(dialog.commit_message(), "Review driver module\n\nAssisted-by: ZCode")
             dialog.confirm.click()
             confirmation.append((dialog.result(), dialog.detail.text()))
             return QDialog.DialogCode.Rejected
 
-        with patch.object(QDialog, "exec", new=check_optional_marker):
+        with patch.object(QDialog, "exec", new=choose_agent):
             self.window.commit_button.click()
         self.assertEqual(len(confirmation), 1)
         self.assertEqual(confirmation[0][0], QDialog.DialogCode.Accepted)
-        self.assertIn("结构化标记", confirmation[0][1])
+        self.assertIn("Assisted-by: ZCode", confirmation[0][1])
         self.repo.commit_selected.assert_not_called()
-        self.window._save_collaborators(marked_profile)
 
-        def choose_agent(dialog):
-            self.assertFalse(dialog.mine.isChecked())
-            self.assertIsNone(dialog.author())
-            self.assertFalse(any("协作者" in button.text() for button in dialog.findChildren(QPushButton)))
-            dialog.agent.setChecked(True)
-            self.assertEqual(dialog.agent_picker.currentIndex(), -1)
-            self.assertFalse(dialog.confirm.isEnabled())
-            dialog.agent_picker.setCurrentIndex(dialog.agent_picker.findData("chatgpt"))
-            self.assertEqual(dialog.agent_name.text(), "ChatGPT")
-            dialog.agent_picker.setCurrentIndex(dialog.agent_picker.findData("zcode"))
-            self.assertEqual(dialog.agent_picker.currentText(), "ZCode")
-            self.assertEqual(dialog.agent_name.text(), "ZCode")
-            self.assertEqual(dialog.agent_email.count(), 1)
-            self.assertEqual(dialog.agent_email.currentText(), "zcode@example.test")
-            self.assertTrue(dialog.confirm.isEnabled())
-            return QDialog.DialogCode.Accepted
-
-        revised = replace(commit("b", "Review driver module", base), author="ZCode",
-                          email="zcode@example.test", message="Review driver module\n\nAgent: zcode")
+        revised = replace(commit("b", "Review driver module", base), email="user@example.test",
+                          message="Review driver module\n\nAssisted-by: ZCode")
 
         def save_checked(*_, **_options):
             self.show_state("main", (revised, base))
             return GitResult(0, "", "")
 
+        def accept_agent(dialog):
+            dialog.agent.click()
+            dialog.agent_picker.setCurrentIndex(dialog.agent_picker.findData("zcode"))
+            dialog.confirm.click()
+            return QDialog.DialogCode.Accepted
+
         self.repo.commit_selected.side_effect = save_checked
-        with patch.object(QDialog, "exec", new=choose_agent):
+        with patch.object(QDialog, "exec", new=accept_agent):
             self.window.commit_button.click()
         self.wait_for(lambda: self.window.data.history[0] == revised, "refresh reviewed Agent commit")
-        self.repo.commit_selected.assert_called_once_with((path,), revised.message, head,
-                                                         author=CommitAuthor("ZCode", "zcode@example.test"))
+        self.repo.commit_selected.assert_called_once_with((path,), revised.message, head)
         self.assertEqual(self.window.collaborators.role(revised), "agent:zcode")
 
     def test_action_sound_plays_at_configured_volume_and_settings_survive_restart(self):
@@ -813,6 +804,85 @@ class UserFlowTests(unittest.TestCase):
         self.assertEqual(self.window.tabs.currentIndex(), 1)
         self.assertEqual(self.window._historical(), agent)
         self.assertEqual(self.window.commit_review.currentIndex(), 0)
+
+    def test_unmarked_statistics_filter_override_and_report_export(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-report-")
+        self.addCleanup(temporary.cleanup)
+        day = date.today().isoformat()
+        mine = replace(commit("a", "本人提交"), email="me@example.test", date=day, message="本人提交")
+        assisted = replace(commit("b", "Agent 提交", mine), email="me@example.test", date=day,
+                           message="Agent 提交\n\nAssisted-by: Bot:model-x")
+        unmarked = replace(commit("c", "未知提交", assisted), date=day)
+        self.show_state("main", (unmarked, assisted, mine))
+        self.repo.commit_activity.return_value = (
+            CommitActivity(unmarked, ("src/a.c",)), CommitActivity(assisted, ("src/a.c",)),
+            CommitActivity(mine, ("README.md",)),
+        )
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.data is not None, "open project")
+        self.window._save_collaborators(Collaborators(
+            frozenset({"me@example.test"}), (Agent("bot", "Bot", email_set("bot@example.test")),),
+        ))
+        self.window.nav.button(5).click()
+        stats = self.window.statistics
+        self.wait_for(lambda: stats.report is not None, "read statistics")
+        self.assertEqual(stats.report.unmarked, 1)
+        self.assertIn("未标记 1（33%）", stats.status.text())
+        self.assertTrue(stats.unmarked_button.isEnabled())
+        self.assertEqual(stats.unmarked_button.text(), "未标记 1")
+        stats.unmarked_button.click()
+        self.assertIn("未标记 · 1 项", stats.detail_title.text())
+        self.assertEqual(stats.details_model.rowCount(), 1)
+        self.assertEqual(stats.details_model.role_text(stats.details_model.entries[0]), "待归类（未标记）")
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=temporary.name):
+            stats.export_button.click()
+        self.wait_for(lambda: "已导出审计报告" in self.window.notice.text(), "export report")
+        files = sorted(Path(temporary.name).iterdir())
+        self.assertEqual([path.suffix for path in files], [".json", ".md"])
+        payload = json.loads(next(path for path in files if path.suffix == ".json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["caliberVersion"], 1)
+        self.assertEqual(payload["totals"]["agent:bot"], 1)
+        self.assertEqual(payload["unmarked"]["count"], 1)
+        self.assertEqual([item["subject"] for item in payload["unmarked"]["commits"]], ["未知提交"])
+        self.assertIn("未标记提交（1 / 3", next(path for path in files if path.suffix == ".md").read_text(encoding="utf-8"))
+        self.window._apply_override(unmarked.oid, "agent:bot")
+        self.wait_for(lambda: stats.report is not None and stats.report.unmarked == 0, "override clears unmarked")
+        self.assertEqual(stats.report.totals["agent:bot"], 2)
+        self.assertEqual(stats.unmarked_button.text(), "未标记 0")
+        self.assertFalse(stats.unmarked_button.isEnabled())
+
+    def test_pause_and_inactive_refresh_throttle(self):
+        self.show_state("main", (commit("a", "base"),))
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.data is not None, "open project")
+        self.wait_for(lambda: not self.window._polling, "initial scan finished")
+        self.window.timer.stop()
+        self.window.pause_button.click()
+        self.assertTrue(self.window._refresh_paused)
+        self.assertEqual(self.window.sync_label.text(), "已暂停自动刷新")
+        self.repo.snapshot.reset_mock()
+        self.window.refresh()
+        self.app.processEvents()
+        self.repo.snapshot.assert_not_called()
+        self.window._refresh_now()
+        self.wait_for(lambda: self.repo.snapshot.called, "manual refresh while paused")
+        self.wait_for(lambda: not self.window._polling, "manual scan finished")
+        self.window.pause_button.click()
+        self.assertFalse(self.window._refresh_paused)
+        self.wait_for(lambda: not self.window._polling, "resumed scan finished")
+        self.window._set_window_active(False)
+        self.assertEqual(self.window.sync_label.text(), "自动刷新（后台降频）")
+        self.window._last_scan = time.monotonic()
+        self.repo.snapshot.reset_mock()
+        self.window.refresh()
+        self.app.processEvents()
+        self.repo.snapshot.assert_not_called()
+        self.window._last_scan = time.monotonic() - 10
+        self.window.refresh()
+        self.wait_for(lambda: self.repo.snapshot.called, "background refresh after throttle window")
+        self.wait_for(lambda: not self.window._polling, "background scan finished")
 
     def test_weekly_statistics_dates_show_the_selected_week_range(self):
         tuesday = Commit("a" * 40, (), "Me", "2026-12-08", "", "周二提交", "me@example.test", "周二提交")
@@ -1348,6 +1418,42 @@ class UserFlowTests(unittest.TestCase):
         self.assertEqual((other_profile.mine, other_profile.agents), (profile.mine, profile.agents))
         self.assertEqual(other_profile.overrides, {"b" * 40: "mine"})
         self.assertIn("alias@example.test", reopened.author_email_choices()[0])
+
+    def test_collaborator_dialog_allows_shared_official_email(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-collaborators-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        settings_path = str(root / "preferences.ini")
+        saved = RecentProjects(QSettings(settings_path, QSettings.Format.IniFormat))
+        shared = Collaborators(
+            frozenset({"me@example.test"}),
+            (Agent("chatgpt", "ChatGPT", email_set("shared@example.test"), "[ChatGPT]"),
+             Agent("trae", "Trae", email_set("shared@example.test"), "[Trae]")),
+        )
+        saved.remember(root / "project")
+        self.assertTrue(saved.remember_collaborators(root / "project", shared))
+        self.close_window()
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.window.show()
+        self.repo.root = root / "project"
+        self.show_state("main", (commit("a", "base"),))
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.data is not None, "open project")
+
+        def save_shared(dialog):
+            save = next(button for button in dialog.findChildren(QPushButton) if button.text() == "保存")
+            save.click()
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(QDialog, "exec", new=save_shared):
+            self.window._configure_collaborators()
+        profile = self.window.collaborators
+        self.assertEqual([agent.primary_email for agent in profile.agents],
+                         ["shared@example.test", "shared@example.test"])
+        legacy = replace(commit("b", "legacy", commit("a", "base")), email="shared@example.test")
+        self.assertEqual(profile.role(legacy), "unknown")
 
     def test_remote_name_dropdown_shows_saved_address_and_allows_new_name(self):
         github = Remote("github", ("https://github.com/example/board.git",))

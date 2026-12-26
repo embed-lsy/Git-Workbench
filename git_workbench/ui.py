@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections import Counter
 from dataclasses import replace
 from datetime import date, timedelta
@@ -30,6 +31,7 @@ from .local_state import load_state, path_key
 from .motion import PageReveal
 from .recent_projects import RecentProjects, project_path_key
 from .remote_dialogs import PullDialog, PushDialog, RemoteDialog
+from .report import audit_payload, overrides_payload, parse_overrides, write_report
 from .statistics_page import StatisticsPage
 from .task_panel import TaskPanel
 from .widgets import (
@@ -38,12 +40,15 @@ from .widgets import (
 )
 from .worktrees import (
     TaskSnapshot, assign_worktree, cleanup_worktree, create_worktree, immediate_task_snapshots,
-    metadata_map, remove_agent_assignments, sync_identities, task_commit_details, task_conflicts, task_states,
+    metadata_map, remove_agent_assignments, task_commit_details, task_conflicts, task_states,
 )
 
 
 _HISTORY_PAGE = 200
 _READ_RETRY_DELAY = 15
+_REFRESH_INTERVAL = 1.5
+_INACTIVE_REFRESH_DELAY = 6.0
+_INACTIVE_TASK_DELAY = 15.0
 _ACTION_NAMES = {"A": "新增", "D": "删除", "M": "修改", "T": "类型变更", "R": "重命名", "C": "复制"}
 _WORKSPACE, _HISTORY, _FILES, _REMOTES, _SETTINGS, _STATISTICS = range(6)
 _OPEN_LAST_SETTING = "app/openLastProject"
@@ -86,6 +91,10 @@ class Workbench(QMainWindow):
         self._epoch = 0
         self._busy = self._polling = self._previewing = self._scan_failed = False
         self._refresh_after = 0.0
+        self._refresh_paused = False
+        self._window_active = True
+        self._last_scan = 0.0
+        self._last_task_refresh = 0.0
         self._file_stamp = None
         self._loaded_preview = None
         self._work_diff_path = None
@@ -135,7 +144,7 @@ class Workbench(QMainWindow):
         self._enable()
 
         self.timer = QTimer(self)
-        self.timer.setInterval(1500)
+        self.timer.setInterval(round(_REFRESH_INTERVAL * 1000))
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
         self.task_timer = QTimer(self)
@@ -183,6 +192,10 @@ class Workbench(QMainWindow):
         bar.addStretch(1)
 
         self.refresh_button = button("刷新", self._refresh_now, icon_name="refresh")
+        self.refresh_button.setToolTip("立即刷新当前仓库")
+        self.pause_button = button("暂停刷新", self._toggle_refresh_pause)
+        self.pause_button.setCheckable(True)
+        self.pause_button.setToolTip("暂停自动刷新（手动刷新仍然可用）")
         self.pull_button = self._button_with_sound("拉取…", self._choose_pull, sound="pull", icon_name="pull")
         self.pull_button.setToolTip("将选定的远程分支拉取到当前本地分支")
         self.push_button = self._button_with_sound("推送…", self._choose_push, sound="push", icon_name="push")
@@ -197,7 +210,8 @@ class Workbench(QMainWindow):
         self.sidebar_toggle = button("", self._toggle_sidebar, icon_name="sidebar")
         self.sidebar_toggle.setAccessibleName("切换主侧栏")
         self.sidebar_toggle.setToolTip("收起主侧栏（Ctrl+B）")
-        for control in (self.refresh_button, self.pull_button, self.remote_target, self.push_button, self.sidebar_toggle):
+        for control in (self.refresh_button, self.pause_button, self.pull_button, self.remote_target,
+                        self.push_button, self.sidebar_toggle):
             control.setObjectName("toolbarButton")
             bar.addWidget(control)
         outer.addWidget(top)
@@ -280,6 +294,9 @@ class Workbench(QMainWindow):
         self.statistics = StatisticsPage()
         self.statistics.filters_changed.connect(self._refresh_statistics)
         self.statistics.commit_requested.connect(self._open_statistics_commit)
+        self.statistics.export_requested.connect(self._export_report)
+        self.statistics.details.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.statistics.details.customContextMenuRequested.connect(self._statistics_context_menu)
         pages = (
             ("源代码管理", "变更文件", "branch", *self._build_workspace()),
             ("分支与历史", "提交图", "graph", *self._build_history()),
@@ -846,6 +863,12 @@ class Workbench(QMainWindow):
         row.addWidget(section_title("协作者", "user"), 1)
         self.collaborator_button = button("管理协作者…", self._configure_collaborators, icon_name="user")
         row.addWidget(self.collaborator_button)
+        self.export_overrides_button = button("导出归类表…", self._export_overrides, icon_name="details")
+        self.export_overrides_button.setToolTip("导出当前项目的本机手动归类表（JSON）")
+        row.addWidget(self.export_overrides_button)
+        self.import_overrides_button = button("导入归类表…", self._import_overrides, icon_name="folder")
+        self.import_overrides_button.setToolTip("从 JSON 文件导入本机手动归类表")
+        row.addWidget(self.import_overrides_button)
         content.addLayout(row)
         self.collaborator_scope = label("", "quiet")
         self.collaborator_scope.setWordWrap(True)
@@ -1213,9 +1236,13 @@ class Workbench(QMainWindow):
             self._task_request.set()
             self._task_request = None
 
-    def _refresh_tasks(self):
+    def _refresh_tasks(self, *, force: bool = False):
+        now = monotonic()
+        if not force and not self._window_active and now - self._last_task_refresh < _INACTIVE_TASK_DELAY:
+            return
         if self.repo is None or self._task_request is not None or self._busy:
             return
+        self._last_task_refresh = now
         repo, profile, epoch = self.repo, self.collaborators, self._epoch
         request = self._task_request = Event()
         previous = self.data if self._scan_epoch == epoch else None
@@ -1360,12 +1387,40 @@ class Workbench(QMainWindow):
         self._statistics_key = self._statistics_cache = None
         self._refresh_statistics()
         self._refresh_remotes()
-        self.refresh()
-        self._refresh_tasks()
+        self.refresh(force=True)
+        self._refresh_tasks(force=True)
 
-    def refresh(self):
+    def _refresh_status_text(self) -> str:
+        if self._refresh_paused:
+            return "已暂停自动刷新"
+        return "自动刷新" if self._window_active else "自动刷新（后台降频）"
+
+    def _toggle_refresh_pause(self, checked: bool = False):
+        self._refresh_paused = bool(checked)
+        self.pause_button.setText("继续刷新" if self._refresh_paused else "暂停刷新")
+        self.sync_label.setText(self._refresh_status_text())
+        if not self._refresh_paused:
+            self.refresh(force=True)
+
+    def _set_window_active(self, active: bool):
+        if active == self._window_active:
+            return
+        self._window_active = active
+        self.sync_label.setText(self._refresh_status_text())
+        if active:
+            self.refresh(force=True)
+            self._refresh_tasks(force=True)
+
+    def refresh(self, *, force: bool = False):
         if self._polling or self._busy or monotonic() < self._refresh_after:
             return
+        now = monotonic()
+        if not force:
+            if self._refresh_paused:
+                return
+            if not self._window_active and now - self._last_scan < _INACTIVE_REFRESH_DELAY:
+                return
+        self._last_scan = now
         if self.repo is None:
             if self._unverified_folder is not None and self._refresh_after:
                 self.open_repo(self._unverified_folder)
@@ -1447,7 +1502,7 @@ class Workbench(QMainWindow):
         self.upstream_badge.setToolTip(upstream_text)
         self.upstream_badge.setVisible(bool(head.branch))
         self._update_remote_target()
-        self.sync_label.setText("自动刷新")
+        self.sync_label.setText(self._refresh_status_text())
         if old_head != head:
             self.checked.clear()
         if not previous or snapshot.work != previous.work:
@@ -1678,7 +1733,7 @@ class Workbench(QMainWindow):
         validation.setWordWrap(True)
 
         def read_agents():
-            names, markers, official_emails = set(), set(), set()
+            names, markers = set(), set()
             taken = {agent.id for agent in self.collaborators.agents}
             agents = []
             for entry in agent_rows:
@@ -1689,24 +1744,33 @@ class Workbench(QMainWindow):
                     continue
                 if not name:
                     raise ValueError("请填写 Agent 名称，或删除这一行。")
+                if any(char in name for char in ":<>") or any(ord(char) < 32 for char in name):
+                    raise ValueError(f"Agent 名称「{name}」不能包含冒号、尖括号或换行。")
                 if name.casefold() in names:
                     raise ValueError(f"Agent 名称「{name}」已存在。")
                 if len(official) > 1:
                     raise ValueError(f"Agent「{name}」只能保留一个正式邮箱，其余旧邮箱会自动作为历史识别信息。")
                 email = next(iter(official), "")
-                if email and email in official_emails:
-                    raise ValueError(f"正式邮箱「{email}」已经被其他 Agent 使用。")
                 if marker and marker.casefold() in markers:
                     raise ValueError(f"提交标记「{marker}」已被其他 Agent 使用。")
                 names.add(name.casefold())
-                if email:
-                    official_emails.add(email)
                 if marker:
                     markers.add(marker.casefold())
                 identity = entry["agent"].id if entry["agent"] is not None else unique_id(name, taken)
                 taken.add(identity)
                 addresses = set(entry["aliases"]) | official
-                agents.append(Agent(identity, name, addresses, marker, primary_email=email))
+                name_aliases = set(entry["name_aliases"])
+                if entry["agent"] is not None and entry["agent"].name.casefold() != name.casefold():
+                    name_aliases.add(entry["agent"].name)
+                agents.append(Agent(identity, name, addresses, marker, primary_email=email,
+                                    name_aliases=name_aliases))
+            owners: dict[str, str] = {}
+            for agent in agents:
+                for value in (agent.name, *agent.name_aliases):
+                    key = value.casefold()
+                    if key in owners and owners[key] != agent.id:
+                        raise ValueError(f"Agent 名称「{value}」与其他 Agent 的名称或历史名称冲突。")
+                    owners[key] = agent.id
             return tuple(agents)
 
         def remove_row(entry):
@@ -1727,13 +1791,14 @@ class Workbench(QMainWindow):
                              else " ".join(sorted(agent.emails)) if agent else "")
             emails = QLineEdit(initial_email)
             emails.setAccessibleName("Agent 正式邮箱")
-            emails.setPlaceholderText("唯一正式邮箱")
+            emails.setPlaceholderText("正式邮箱，用于识别旧提交")
             marker = QLineEdit(agent.marker if agent else "")
             marker.setAccessibleName("Agent 标记")
             marker.setPlaceholderText("标记，例如 [ZCode]")
             picker = self._email_picker(emails, "Agent 作者邮箱", agent_choices)
             entry = {"widget": row, "name": name, "emails": emails, "marker": marker, "agent": agent,
-                     "aliases": set(agent.aliases) if agent else set()}
+                     "aliases": set(agent.aliases) if agent else set(),
+                     "name_aliases": set(agent.name_aliases) if agent else set()}
             remove = button("", lambda checked=False, entry=entry: remove_row(entry), icon_name="trash")
             remove.setAccessibleName(f"删除 Agent {agent.name if agent else ''}".strip())
             remove.setToolTip("从协作者名单中移除此 Agent，保存后生效")
@@ -1748,8 +1813,9 @@ class Workbench(QMainWindow):
         for agent in self.collaborators.agents:
             append_row(agent)
         layout.addWidget(button("添加 Agent…", lambda checked=False: append_row(), icon_name="plus"))
-        hint = label("每个 Agent 只填写一个正式邮箱。旧配置中的其他邮箱会继续用于识别历史提交。"
-                     "新提交统一写入结构化 Agent 标记。协作者名单会在本机共享。", "quiet")
+        hint = label("Agent 名称唯一，提交说明写入 Assisted-by: <名称>:<模型>；改名后旧名称会自动保留为历史别名。"
+                     "每个 Agent 只填写一个正式邮箱，旧配置中的其他邮箱继续用于识别历史提交；"
+                     "多个 Agent 共用同一邮箱时，旧提交按邮箱无法区分，会归为待归类。协作者名单会在本机共享。", "quiet")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         layout.addWidget(validation)
@@ -1779,21 +1845,90 @@ class Workbench(QMainWindow):
         if row is None or self.repo is None:
             return
         commit = row.data(1, DATA_ROLE)
+        self._classify_commit(commit, self.history.viewport().mapToGlobal(position))
+
+    def _statistics_context_menu(self, position):
+        table = self.statistics.details
+        index = table.indexAt(position)
+        if not index.isValid() or self.repo is None:
+            return
+        entry = self.statistics.details_model.entries[index.row()]
+        self._classify_commit(entry.activity.commit, table.viewport().mapToGlobal(position))
+
+    def _classify_commit(self, commit, global_position):
         menu = QMenu(self)
         actions = {menu.addAction(f"归类为{self.collaborators.role_name(role)}"): role
                    for role in self.collaborators.role_order()}
         if commit.oid in self.collaborators.overrides:
             menu.addSeparator()
             actions[menu.addAction("清除本机归类")] = ""
-        chosen = menu.exec(self.history.viewport().mapToGlobal(position))
+        chosen = menu.exec(global_position)
         if chosen in actions:
-            overrides = self.collaborators.overrides.copy()
-            role = actions[chosen]
-            if role:
-                overrides[commit.oid] = role
-            else:
-                overrides.pop(commit.oid, None)
-            self._save_collaborators(replace(self.collaborators, overrides=overrides))
+            self._apply_override(commit.oid, actions[chosen])
+
+    def _apply_override(self, oid: str, role: str):
+        overrides = self.collaborators.overrides.copy()
+        if role:
+            overrides[oid] = role
+        else:
+            overrides.pop(oid, None)
+        self._save_collaborators(replace(self.collaborators, overrides=overrides))
+
+    def _export_report(self):
+        report = self.statistics.report
+        if report is None or self._statistics_cache is None:
+            self._set_notice("统计尚未加载，暂时不能导出报告。", fail=True)
+            return
+        directory = QFileDialog.getExistingDirectory(self, "选择报告导出目录")
+        if not directory:
+            return
+        source, _entries = self._statistics_cache
+        _repo, _tips, start, end = source
+        scope = {
+            "days": self.statistics.period.currentData(),
+            "branch": self.statistics.branch.currentText(),
+        }
+        payload = audit_payload(report, self.collaborators, scope)
+        try:
+            paths = write_report(payload, directory)
+        except OSError as error:
+            self._set_notice(f"导出报告失败：{error}", fail=True)
+            return
+        self._set_notice("已导出审计报告：" + "、".join(path.name for path in paths), success=True)
+
+    def _export_overrides(self):
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "导出归类表", "git-workbench-overrides.json", "JSON 文件 (*.json)",
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text(
+                json.dumps(overrides_payload(self.collaborators.overrides), ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as error:
+            self._set_notice(f"导出归类表失败：{error}", fail=True)
+            return
+        self._set_notice(f"已导出 {len(self.collaborators.overrides)} 条本机归类。", success=True)
+
+    def _import_overrides(self):
+        path, _filter = QFileDialog.getOpenFileName(
+            self, "导入归类表", "", "JSON 文件 (*.json)",
+        )
+        if not path:
+            return
+        try:
+            imported = parse_overrides(Path(path).read_text(encoding="utf-8"), self.collaborators.role_order())
+        except (OSError, ValueError) as error:
+            self._set_notice(f"导入归类表失败：{error}", fail=True)
+            return
+        if not imported:
+            self._set_notice("归类表中没有可导入的记录。")
+            return
+        overrides = {**self.collaborators.overrides, **imported}
+        if self._save_collaborators(replace(self.collaborators, overrides=overrides)):
+            self._set_notice(f"已导入 {len(imported)} 条本机归类。", success=True)
 
     def _save_collaborators(self, profile, *, force: bool = False):
         removed = ({agent.id for agent in self.collaborators.agents}
@@ -1818,12 +1953,6 @@ class Workbench(QMainWindow):
                     for agent_id in busy:
                         remove_agent_assignments(self.repo, agent_id)
                         claims.remove_agent(agent_id)
-        if self.repo is not None:
-            try:
-                sync_identities(self.repo, profile)
-            except GitFailure as error:
-                self._set_notice(str(error), fail=True)
-                return False
         self.collaborators = profile
         saved = self.recent_projects.remember_collaborators(self.repo.root, profile)
         self._rebuild_role_chips()
@@ -2078,6 +2207,9 @@ class Workbench(QMainWindow):
         self.refresh_button.setEnabled(bool(self.repo or self._unverified_folder) and not self._busy)
         self.identity_button.setEnabled(bool(self.repo) and not self._busy)
         self.collaborator_button.setEnabled(bool(self.repo) and not self._busy)
+        self.export_overrides_button.setEnabled(
+            bool(self.repo) and not self._busy and bool(self.collaborators.overrides))
+        self.import_overrides_button.setEnabled(bool(self.repo) and not self._busy)
         self.collaborator_scope.setText(
             f"{self.repo.root.name} · 协作者名单在本机共享保存，切换项目后继续使用；手动归类仅用于当前项目。"
             if self.repo else "打开仓库后可管理本机共用的协作者名单。"
@@ -2151,10 +2283,10 @@ class Workbench(QMainWindow):
 
         if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.can_submit():
             return
-        author, message = dialog.author(), dialog.commit_message()
+        message = dialog.commit_message()
 
         def work():
-            result = repo.commit_selected(paths, message, head, author=author)
+            result = repo.commit_selected(paths, message, head)
             if context.agent is not None and context.automatic:
                 clear_committed_claims(repo, self.collaborators, selected)
             return result
@@ -2572,6 +2704,10 @@ class Workbench(QMainWindow):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange:
             self.backdrop.sync_animation()
+        elif event.type() == QEvent.Type.WindowActivate:
+            self._set_window_active(True)
+        elif event.type() == QEvent.Type.WindowDeactivate:
+            self._set_window_active(False)
 
     def closeEvent(self, event):
         if self._busy:

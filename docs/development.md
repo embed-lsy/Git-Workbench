@@ -32,7 +32,7 @@ python -m git_workbench "path/to/repository"
 python -m unittest discover -s tests -v
 ```
 
-当前测试基线为 66 项。Git 操作用例在系统临时目录创建独立仓库，界面用例使用测试数据和临时配置。真实仓库验证应使用专门的测试仓库，不要指向正在工作的项目。
+当前测试基线为 79 项。Git 操作用例在系统临时目录创建独立仓库，界面用例使用测试数据和临时配置。真实仓库验证应使用专门的测试仓库，不要指向正在工作的项目。
 
 测试文件按职责划分如下。
 
@@ -41,10 +41,11 @@ python -m unittest discover -s tests -v
 | `tests/test_gitrepo.py` | Git 启动环境、仓库读取、提交、分支、合并和恢复 |
 | `tests/test_project_sync.py` | 新建和初始化仓库、拉取与远程同步 |
 | `tests/test_push.py` | 推送选择、输出脱敏和错误处理 |
-| `tests/test_activity.py` | 协作者归类、提交统计、周范围与模块聚合 |
-| `tests/test_ui.py` | 主窗口流程、设置、页面布局和交互 |
+| `tests/test_activity.py` | 协作者归类、`Assisted-by` 解析、共同提交和未标记统计、周范围与模块聚合 |
+| `tests/test_report.py` | 审计报告数据、Markdown 渲染、文件导出和归类表校验 |
+| `tests/test_ui.py` | 主窗口流程、设置、页面布局、未标记筛选、报告导出和刷新控制 |
 | `tests/test_boot.py` | 开机动画状态和偏好判断 |
-| `tests/test_collaboration_upgrade.py` | 结构化身份、正式邮箱迁移、文件登记、worktree 和自动归属提交 |
+| `tests/test_collaboration_upgrade.py` | 结构化身份、正式邮箱迁移、文件登记、worktree、命令行入口和自动归属提交 |
 
 ## 分支协作
 

@@ -15,6 +15,7 @@ FIXED_ROLE_NAMES = {"mine": "我的", "other": "其他", "unknown": "待归类"}
 FIXED_ROLE_COLORS = {"mine": "#63adff", "other": "#96b0b0", "unknown": "#a0a0a0"}
 AGENT_ROLE_COLORS = ("#c29bf2", "#4dd4ba", "#efbf6d", "#ee8b9e", "#6dcfed", "#b4ce84", "#b695f3")
 AGENT_TRAILER_RE = re.compile(r"(?im)^Agent:\s*([^\r\n]+?)\s*$")
+ASSISTED_BY_RE = re.compile(r"(?im)^Assisted-by:\s*([^\r\n]+?)\s*$")
 
 
 class AgentTrailerConflict(ValueError):
@@ -65,18 +66,49 @@ def agent_trailers(message: str) -> tuple[str, ...]:
     return tuple(values)
 
 
-def append_agent_trailer(message: str, agent_id: str) -> str:
-    """Append one Agent trailer, rejecting an existing conflicting declaration."""
-    agent_id = agent_id.strip()
-    if not agent_id or any(char in agent_id for char in "\r\n<>"):
-        raise ValueError("Agent ID 无效。")
-    existing = agent_trailers(message)
-    if existing:
-        if {value.casefold() for value in existing} != {agent_id.casefold()}:
-            raise AgentTrailerConflict("提交说明中已经包含其他或冲突的 Agent 标记。")
+def assisted_by_trailers(message: str) -> tuple[tuple[str, str], ...]:
+    """Return distinct (display name, model) pairs from Assisted-by trailers in source order."""
+    values: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for match in ASSISTED_BY_RE.finditer(message or ""):
+        raw = match.group(1).strip()
+        if not raw:
+            continue
+        name, _, model = raw.partition(":")
+        name, model = name.strip(), model.strip()
+        key = f"{name.casefold()}:{model.casefold()}"
+        if name and key not in seen:
+            seen.add(key)
+            values.append((name, model))
+    return tuple(values)
+
+
+def _assisted_by_value(agent_name: str, model: str) -> str:
+    name = (agent_name or "").strip()
+    model = (model or "").strip()
+    if not name or any(char in name for char in "\r\n:<>") or any(ord(char) < 32 for char in name):
+        raise ValueError("Agent 显示名无效：不能为空，也不能包含冒号、尖括号或换行。")
+    if any(char in model for char in "\r\n<>") or any(ord(char) < 32 for char in model):
+        raise ValueError("模型版本无效：不能包含换行、尖括号或控制字符。")
+    return f"{name}:{model}" if model else name
+
+
+def append_assisted_by(message: str, agent_name: str, model: str = "", *, legacy_id: str = "") -> str:
+    """Append one Assisted-by trailer, rejecting existing conflicting declarations."""
+    value = _assisted_by_value(agent_name, model)
+    declared = {name.casefold() for name, _model in assisted_by_trailers(message)}
+    if declared:
+        if declared != {agent_name.strip().casefold()}:
+            raise AgentTrailerConflict("提交说明中已经包含其他或冲突的 Assisted-by 标记。")
         return message
+    legacy = {item.casefold() for item in agent_trailers(message)}
+    if legacy:
+        if legacy_id and legacy == {legacy_id.strip().casefold()}:
+            return message
+        raise AgentTrailerConflict("提交说明中已经包含其他或冲突的 Agent 标记。")
     body = (message or "").rstrip()
-    return f"{body}\n\nAgent: {agent_id}" if body else f"Agent: {agent_id}"
+    line = f"Assisted-by: {value}"
+    return f"{body}\n\n{line}" if body else line
 
 
 @dataclass(frozen=True)
@@ -86,6 +118,7 @@ class Agent:
     emails: frozenset[str] = frozenset()
     marker: str = ""
     primary_email: str = ""
+    name_aliases: frozenset[str] = frozenset()
 
     def __post_init__(self):
         addresses = self.emails if isinstance(self.emails, str) else " ".join(self.emails)
@@ -95,11 +128,22 @@ class Agent:
             addresses = addresses | {primary}
         elif len(addresses) == 1:
             primary = next(iter(addresses))
+        name = self.name.strip() or "Agent"
+        raw_aliases = ((self.name_aliases,) if isinstance(self.name_aliases, str) else self.name_aliases)
+        aliases = frozenset(
+            value.strip() for value in raw_aliases
+            if value and value.strip() and value.strip().casefold() != name.casefold()
+        )
         object.__setattr__(self, "id", self.id.strip())
-        object.__setattr__(self, "name", self.name.strip() or "Agent")
+        object.__setattr__(self, "name", name)
         object.__setattr__(self, "emails", addresses)
         object.__setattr__(self, "marker", self.marker.strip())
         object.__setattr__(self, "primary_email", primary)
+        object.__setattr__(self, "name_aliases", aliases)
+
+    def matches_name(self, value: str) -> bool:
+        wanted = value.strip().casefold()
+        return wanted == self.name.casefold() or any(wanted == alias.casefold() for alias in self.name_aliases)
 
     @property
     def email(self) -> str:
@@ -147,12 +191,44 @@ class Collaborators:
             return FIXED_ROLE_COLORS.get(role, "#a0a0a0")
         return AGENT_ROLE_COLORS[self.agents.index(agent) % len(AGENT_ROLE_COLORS)]
 
+    def override_for(self, commit: Commit) -> str | None:
+        role = self.overrides.get(commit.oid)
+        # Overrides pointing at a removed agent fall through to normal matching.
+        if role in FIXED_ROLES or self.agent_for(role) is not None:
+            return role
+        return None
+
+    def roles(self, commit: Commit) -> tuple[str, ...]:
+        """Return every attributed role, in declaration order. Multi-line Assisted-by yields several."""
+        override = self.override_for(commit)
+        if override is not None:
+            return (override,)
+        message = commit.message or commit.subject
+        assisted = assisted_by_trailers(message)
+        if assisted:
+            matched: list[Agent] = []
+            for name, _model in assisted:
+                candidates = tuple(agent for agent in self.agents if agent.matches_name(name))
+                if len(candidates) != 1:
+                    return ("unknown",)
+                if candidates[0] not in matched:
+                    matched.append(candidates[0])
+            return tuple(agent_key(agent.id) for agent in matched)
+        return (self._legacy_role(commit),)
+
     def role(self, commit: Commit) -> str:
-        if commit.oid in self.overrides:
-            role = self.overrides[commit.oid]
-            # Overrides pointing at a removed agent fall through to normal matching.
-            if role in FIXED_ROLES or self.agent_for(role) is not None:
-                return role
+        return self.roles(commit)[0]
+
+    def is_unmarked(self, commit: Commit) -> bool:
+        """True when no Assisted-by or legacy Agent trailer and no local override confirms the owner."""
+        if self.override_for(commit) is not None:
+            return False
+        message = commit.message or commit.subject
+        if assisted_by_trailers(message) or agent_trailers(message):
+            return self.roles(commit) == ("unknown",)
+        return self.role(commit) != "mine"
+
+    def _legacy_role(self, commit: Commit) -> str:
         message = (commit.message or commit.subject).strip().casefold()
         trailers = agent_trailers(commit.message or commit.subject)
         if trailers:
@@ -185,7 +261,8 @@ class Collaborators:
         return json.dumps({
             "mine": sorted(self.mine),
             "agents": [{"id": agent.id, "name": agent.name, "email": agent.primary_email,
-                        "aliases": sorted(agent.aliases), "marker": agent.marker}
+                        "aliases": sorted(agent.aliases), "marker": agent.marker,
+                        "nameAliases": sorted(agent.name_aliases)}
                        for agent in self.agents],
             "overrides": self.overrides,
         }, ensure_ascii=False)
@@ -207,9 +284,11 @@ class Collaborators:
                     if "email" in item or "aliases" in item:
                         addresses = email_set(" ".join(item.get("aliases", ())) + " " + item.get("email", ""))
                         agent = Agent(item["id"], item["name"], addresses, item.get("marker", ""),
-                                      primary_email=item.get("email", ""))
+                                      primary_email=item.get("email", ""),
+                                      name_aliases=item.get("nameAliases", ()))
                     else:
-                        agent = Agent(item["id"], item["name"], item["emails"], item["marker"])
+                        agent = Agent(item["id"], item["name"], item["emails"], item["marker"],
+                                      name_aliases=item.get("nameAliases", ()))
                     agent = replace(agent, id=unique_id(agent.id or agent.name, taken))
                     taken.add(agent.id)
                     agents.append(agent)
@@ -238,6 +317,16 @@ class Collaborators:
 class ActivityEntry:
     activity: CommitActivity
     role: str
+    roles: tuple[str, ...] = ()
+    unmarked: bool = False
+
+    def __post_init__(self):
+        if not self.roles:
+            object.__setattr__(self, "roles", (self.role,))
+
+    @property
+    def shared(self) -> bool:
+        return len(self.roles) > 1
 
 
 @dataclass(frozen=True)
@@ -251,6 +340,8 @@ class ActivityReport:
     roles: tuple[str, ...] = ()
     start: str = ""
     end: str = ""
+    shared_commits: int = 0
+    unmarked: int = 0
 
 
 def module_name(path: str) -> str:
@@ -260,7 +351,11 @@ def module_name(path: str) -> str:
 def activity_report(data: tuple[CommitActivity, ...], profile: Collaborators, start: str, end: str) -> ActivityReport:
     ordered = sorted(data, key=lambda item: item.commit.date, reverse=True)
     roles = profile.role_order()
-    entries = tuple(ActivityEntry(item, profile.role(item.commit)) for item in ordered)
+    entries = []
+    for item in ordered:
+        attributed = profile.roles(item.commit)
+        entries.append(ActivityEntry(item, attributed[0], attributed, profile.is_unmarked(item.commit)))
+    entries = tuple(entries)
     merges = tuple(entry for entry in entries if len(entry.activity.commit.parents) > 1)
     ordinary = tuple(entry for entry in entries if len(entry.activity.commit.parents) < 2)
     modules = defaultdict(lambda: defaultdict(list))
@@ -270,11 +365,13 @@ def activity_report(data: tuple[CommitActivity, ...], profile: Collaborators, st
     for entry in ordinary:
         day = date.fromisoformat(entry.activity.commit.date)
         monday = day - timedelta(days=day.weekday())
-        weeks[monday.isoformat()][entry.role].append(entry)
-        totals[entry.role] += 1
-        touched[entry.role].update(entry.activity.files)
-        for folder in {module_name(path) for path in entry.activity.files}:
-            modules[folder][entry.role].append(entry)
+        folders = {module_name(path) for path in entry.activity.files}
+        for role in entry.roles:
+            weeks[monday.isoformat()][role].append(entry)
+            totals[role] += 1
+            touched[role].update(entry.activity.files)
+            for folder in folders:
+                modules[folder][role].append(entry)
     agent_files: set[str] = set()
     for role in roles:
         if is_agent_key(role):
@@ -289,9 +386,14 @@ def activity_report(data: tuple[CommitActivity, ...], profile: Collaborators, st
     def groups(values, keys):
         return tuple((key, {role: tuple(rows) for role, rows in values[key].items()}) for key in keys)
 
-    folders = sorted(modules, key=lambda name: (-sum(map(len, modules[name].values())), name.casefold()))
+    folders = sorted(modules, key=lambda name: (
+        -len({entry.activity.commit.oid for rows in modules[name].values() for entry in rows}), name.casefold(),
+    ))
+    shared_commits = sum(1 for entry in ordinary if entry.shared)
+    unmarked = sum(1 for entry in ordinary if entry.unmarked)
     return ActivityReport(ordinary, merges, groups(weeks, sorted(weeks)), groups(modules, folders),
-                          totals, len(touched["mine"] & agent_files), roles, start, end)
+                          totals, len(touched["mine"] & agent_files), roles, start, end,
+                          shared_commits, unmarked)
 
 
 def week_bounds(week: str, start: str = "", end: str = "") -> tuple[date, date]:

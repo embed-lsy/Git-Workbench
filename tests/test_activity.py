@@ -134,3 +134,72 @@ class GitActivityTests(unittest.TestCase):
         ambiguous = replace(value, message="Review [ZCode] and [ChatGPT]")
         self.assertEqual(shared.role(ambiguous), "unknown")
         self.assertEqual(shared.role(replace(ambiguous, message=ambiguous.message + "\n\n[ChatGPT]")), "agent:gpt")
+
+    def test_assisted_by_resolves_display_name_model_and_aliases(self):
+        profile = Collaborators(
+            email_set("me@example.test"),
+            (Agent("claude", "Claude Code", email_set("claude@example.test"), name_aliases=("Claude",)),
+             Agent("codex", "Codex", email_set("codex@example.test"))),
+        )
+        base = Commit("a" * 40, (), "Me", "2026-01-01", "", "work", "me@example.test")
+        self.assertEqual(profile.role(replace(base, message="work\n\nAssisted-by: Claude Code:claude-sonnet-4-6")),
+                         "agent:claude")
+        self.assertEqual(profile.role(replace(base, message="work\n\nAssisted-by: claude")), "agent:claude")
+        self.assertEqual(profile.role(replace(base, message="work\n\nAssisted-by: Missing:model")), "unknown")
+        both = replace(base, message="work\n\nAgent: claude\n\nAssisted-by: Codex")
+        self.assertEqual(profile.role(both), "agent:codex")
+        shared = replace(base, message="work\n\nAssisted-by: Claude Code:claude-sonnet-4-6\nAssisted-by: Codex:gpt-5")
+        self.assertEqual(profile.roles(shared), ("agent:claude", "agent:codex"))
+        self.assertEqual(profile.role(shared), "agent:claude")
+        self.assertEqual(profile.roles(replace(base, message="work\n\nAssisted-by: Codex\nAssisted-by: Codex:gpt-5")),
+                         ("agent:codex",))
+
+    def test_name_aliases_roundtrip_and_ambiguous_alias(self):
+        agent = Agent("claude", "Claude Code", name_aliases=("Claude", "claude code"))
+        self.assertEqual(agent.name_aliases, frozenset({"Claude"}))
+        profile = Collaborators(frozenset(), (agent,))
+        self.assertEqual(Collaborators.decode(profile.encode()).agents, (agent,))
+        ambiguous = Collaborators(
+            frozenset(),
+            (Agent("a", "Alpha", name_aliases=("Shared",)), Agent("b", "Beta", name_aliases=("Shared",))),
+        )
+        commit = Commit("b" * 40, (), "Me", "2026-01-01", "", "work", "me@example.test", "work\n\nAssisted-by: Shared")
+        self.assertEqual(ambiguous.roles(commit), ("unknown",))
+
+    def test_multi_agent_counts_each_role_once_and_marks_shared_and_unmarked(self):
+        day = "2026-12-07"
+        profile = Collaborators(
+            email_set("me@example.test"),
+            (Agent("claude", "Claude", email_set("claude@example.test")),
+             Agent("codex", "Codex", email_set("codex@example.test"))),
+        )
+        shared = Commit("a" * 40, (), "Me", day, "", "pair", "me@example.test",
+                        "pair\n\nAssisted-by: Claude:claude-sonnet-4-6\nAssisted-by: Codex:gpt-5")
+        mine = Commit("b" * 40, (), "Me", day, "", "own", "me@example.test", "own")
+        legacy = Commit("c" * 40, (), "Bot", day, "", "legacy", "claude@example.test", "legacy")
+        unresolved = Commit("d" * 40, (), "Bot", day, "", "ghost", "nobody@example.test", "ghost\n\nAssisted-by: Ghost")
+        data = tuple(CommitActivity(commit, ("src/a.c",)) for commit in (shared, mine, legacy, unresolved))
+        report = activity_report(data, profile, "2026-12-07", "2026-12-13")
+        self.assertEqual(report.totals["agent:claude"], 2)
+        self.assertEqual(report.totals["agent:codex"], 1)
+        self.assertEqual(report.totals["mine"], 1)
+        self.assertEqual(report.totals["unknown"], 1)
+        self.assertEqual(report.shared_commits, 1)
+        entries = {entry.activity.commit.subject: entry for entry in report.ordinary}
+        self.assertEqual(entries["pair"].roles, ("agent:claude", "agent:codex"))
+        self.assertTrue(entries["pair"].shared)
+        self.assertFalse(entries["pair"].unmarked)
+        self.assertFalse(entries["own"].unmarked)
+        self.assertTrue(entries["legacy"].unmarked)
+        self.assertTrue(entries["ghost"].unmarked)
+        self.assertEqual(report.unmarked, 2)
+        week_groups = dict(report.weeks)["2026-12-07"]
+        self.assertEqual(len(week_groups["agent:claude"]), 2)
+        self.assertEqual(len(week_groups["agent:codex"]), 1)
+        module_groups = dict(report.modules)["src"]
+        self.assertEqual(len(module_groups["agent:claude"]), 2)
+        self.assertEqual(len(module_groups["agent:codex"]), 1)
+        # A local override confirms attribution and clears the unmarked flag.
+        confirmed = Collaborators(profile.mine, profile.agents, {legacy.oid: "agent:codex"})
+        self.assertFalse(confirmed.is_unmarked(legacy))
+        self.assertEqual(confirmed.roles(legacy), ("agent:codex",))

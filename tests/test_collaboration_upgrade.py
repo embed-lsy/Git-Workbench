@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -11,7 +12,7 @@ from unittest.mock import patch
 from git_workbench.claims import ClaimStore
 from git_workbench.cli import main as cli_main
 from git_workbench.collaboration import (
-    Agent, AgentTrailerConflict, Collaborators, append_agent_trailer, email_set,
+    Agent, AgentTrailerConflict, Collaborators, append_assisted_by, email_set,
 )
 from git_workbench.committing import clear_committed_claims, commit_context
 from git_workbench.gitrepo import Commit, GitFailure, Repository
@@ -54,10 +55,21 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(chosen.aliases, frozenset({"old@example.test"}))
         self.assertEqual(Collaborators.decode(replace(decoded, agents=(chosen,)).encode()).agents[0], chosen)
 
-    def test_append_trailer_rejects_conflicts(self):
-        self.assertEqual(append_agent_trailer("work", "codex"), "work\n\nAgent: codex")
+    def test_append_assisted_by_rejects_conflicts(self):
+        self.assertEqual(append_assisted_by("work", "Codex"), "work\n\nAssisted-by: Codex")
+        self.assertEqual(append_assisted_by("work", "Codex", "gpt-5"), "work\n\nAssisted-by: Codex:gpt-5")
+        self.assertEqual(append_assisted_by("work\n\nAssisted-by: Codex", "Codex", "gpt-5"),
+                         "work\n\nAssisted-by: Codex")
+        self.assertEqual(append_assisted_by("work\n\nAgent: codex", "Codex", legacy_id="codex"),
+                         "work\n\nAgent: codex")
         with self.assertRaises(AgentTrailerConflict):
-            append_agent_trailer("work\n\nAgent: claude", "codex")
+            append_assisted_by("work\n\nAssisted-by: Claude", "Codex")
+        with self.assertRaises(AgentTrailerConflict):
+            append_assisted_by("work\n\nAgent: claude", "Codex")
+        with self.assertRaises(ValueError):
+            append_assisted_by("work", "Bad:Name")
+        with self.assertRaises(ValueError):
+            append_assisted_by("work", "Codex", "bad\nmodel")
 
 
 class WorkflowTests(unittest.TestCase):
@@ -92,8 +104,8 @@ class WorkflowTests(unittest.TestCase):
         path = create_worktree(self.repo, self.profile, "codex", "motor")
         self.assertEqual(path.parent, self.root.parent)
         self.assertIn("codex", path.name)
-        self.assertEqual(git(path, "config", "--local", "user.name"), "Codex")
-        self.assertEqual(git(path, "config", "--local", "user.email"), "codex@example.test")
+        self.assertEqual(git(path, "config", "--local", "user.name"), "Project User")
+        self.assertEqual(git(path, "config", "--local", "user.email"), "user@example.test")
         metadata = metadata_for(self.repo, path)
         self.assertEqual((metadata.agent_id, metadata.module), ("codex", "motor"))
         (path / "motor.c").write_text("void run(void) {}\n", encoding="utf-8")
@@ -101,11 +113,15 @@ class WorkflowTests(unittest.TestCase):
         previous = os.getcwd()
         try:
             os.chdir(path)
-            self.assertEqual(cli_main(["commit", "-m", "add motor"], profile_loader=lambda: self.profile), 0)
+            self.assertEqual(cli_main(["collaborators", "--current", "--json"], profile_loader=lambda: self.profile), 0)
+            self.assertEqual(cli_main(["commit", "-m", "add motor", "--model", "gpt-5"],
+                                      profile_loader=lambda: self.profile), 0)
         finally:
             os.chdir(previous)
         message = git(path, "log", "-1", "--format=%B")
-        self.assertIn("Agent: codex", message)
+        self.assertIn("Assisted-by: Codex:gpt-5", message)
+        self.assertEqual(git(path, "log", "-1", "--format=%an <%ae>|%cn <%ce>"),
+                         "Project User <user@example.test>|Project User <user@example.test>")
         snapshots = task_snapshots(self.repo, self.profile)
         linked = next(item for item in snapshots if not item.is_main)
         self.assertEqual((linked.agent_id, linked.ahead, linked.clean), ("codex", 1, True))
@@ -136,7 +152,7 @@ class WorkflowTests(unittest.TestCase):
         only_a = tuple(item for item in self.repo.state().changes if item.path == "a.c")
         context = commit_context(self.repo, self.profile, only_a)
         self.assertEqual(context.agent.id, "codex")
-        message = append_agent_trailer("change a", context.agent.id)
+        message = append_assisted_by("change a", context.agent.name)
         git(self.root, "commit", "--only", "a.c", "-m", message)
         clear_committed_claims(self.repo, self.profile, only_a)
         remaining = store.pending_summary()
@@ -161,6 +177,44 @@ class WorkflowTests(unittest.TestCase):
         snapshots = task_snapshots(self.repo, self.profile)
         self.assertTrue(all(item.conflict for item in snapshots))
         self.assertTrue(all("README.md" in item.conflict_paths for item in snapshots))
+
+    def test_cli_commit_in_main_worktree_keeps_human_author(self):
+        git(self.root, "switch", "-c", "task/main-cli")
+        (self.root / "a.c").write_text("one\n", encoding="utf-8")
+        git(self.root, "add", "a.c")
+        store = ClaimStore(self.repo, self.profile)
+        store.claim("codex", ["a.c"])
+        previous = os.getcwd()
+        try:
+            os.chdir(self.root)
+            self.assertEqual(cli_main(["commit", "-m", "change a"], profile_loader=lambda: self.profile), 0)
+        finally:
+            os.chdir(previous)
+        self.assertEqual(git(self.root, "log", "-1", "--format=%B"), "change a\n\nAssisted-by: Codex")
+        self.assertEqual(git(self.root, "log", "-1", "--format=%an <%ae>"), "Project User <user@example.test>")
+        self.assertEqual(store.pending_summary(), ())
+
+    def test_cli_report_exports_json_and_markdown(self):
+        git(self.root, "switch", "-c", "task/report")
+        (self.root / "a.c").write_text("one\n", encoding="utf-8")
+        git(self.root, "add", "a.c")
+        git(self.root, "commit", "-m", append_assisted_by("add a", "Codex", "gpt-5"))
+        output = Path(self.temporary.name) / "reports"
+        previous = os.getcwd()
+        try:
+            os.chdir(self.root)
+            self.assertEqual(cli_main(["report", "--days", "30", "--output", str(output)],
+                                      profile_loader=lambda: self.profile), 0)
+        finally:
+            os.chdir(previous)
+        files = sorted(output.iterdir())
+        self.assertEqual([path.suffix for path in files], [".json", ".md"])
+        payload = json.loads(next(path for path in files if path.suffix == ".json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["totals"]["mine"], 1)
+        self.assertEqual(payload["totals"]["agent:codex"], 1)
+        self.assertEqual(payload["unmarked"]["count"], 0)
+        markdown = next(path for path in files if path.suffix == ".md").read_text(encoding="utf-8")
+        self.assertIn("| Codex | 1 |", markdown)
 
 
 if __name__ == "__main__":
