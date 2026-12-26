@@ -1,0 +1,2 @@
+# 统一文本文件为 LF 行尾，避免 Windows 下 core.autocrlf 产生假修改
+* text=auto eol=lf
