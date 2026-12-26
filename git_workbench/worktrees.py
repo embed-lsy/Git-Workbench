@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .collaboration import Agent, Collaborators
-from .gitrepo import GitFailure, Repository, _run
-from .local_state import load_state, path_key, update_state
+from .gitrepo import GitFailure, Repository, WorkState, _revision_input, _run
+from .local_state import common_git_dir, load_state, path_key, update_state
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,7 @@ class RawWorktree:
     locked: str = ""
     prunable: str = ""
     is_main: bool = False
+    git_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,7 @@ class TaskSnapshot:
     conflict_with: tuple[str, ...] = ()
     missing: bool = False
     error: str = ""
+    loading: bool = False
 
     @property
     def key(self) -> str:
@@ -80,7 +84,7 @@ class TaskSnapshot:
 
 
 def list_raw_worktrees(repo: Repository) -> tuple[RawWorktree, ...]:
-    result = _run(repo.root, "worktree", "list", "--porcelain", purpose="无法读取仓库的 worktree 列表。")
+    result = _run(repo.root, "worktree", "list", "--porcelain", "-z", purpose="无法读取仓库的 worktree 列表。")
     rows: list[RawWorktree] = []
     values: dict[str, str] = {}
     flags: set[str] = set()
@@ -96,13 +100,13 @@ def list_raw_worktrees(repo: Repository) -> tuple[RawWorktree, ...]:
                 branch=branch_ref.removeprefix("refs/heads/") if branch_ref else "",
                 detached="detached" in flags,
                 bare="bare" in flags,
-                locked=values.get("locked", "1") if "locked" in flags else "",
-                prunable=values.get("prunable", "1") if "prunable" in flags else "",
+                locked=values.get("locked", "1" if "locked" in flags else ""),
+                prunable=values.get("prunable", "1" if "prunable" in flags else ""),
                 is_main=not rows,
             ))
         values, flags = {}, set()
 
-    for line in result.stdout.splitlines():
+    for line in result.stdout.split("\0"):
         if not line:
             flush()
             continue
@@ -115,11 +119,71 @@ def list_raw_worktrees(repo: Repository) -> tuple[RawWorktree, ...]:
     return tuple(rows)
 
 
+def read_worktree_views(repo: Repository) -> tuple[RawWorktree, ...]:
+    """Read the local registry and HEAD names for the first paint."""
+    git_dir = Path(repo.git_dir)
+    common = common_git_dir(repo)
+    is_primary = git_dir.resolve() == common
+    rows: dict[str, RawWorktree] = {}
+
+    def add(path: Path, directory: Path, *, main: bool = False) -> None:
+        try:
+            head = (directory / "HEAD").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            head = ""
+        branch = head.removeprefix("ref: refs/heads/") if head.startswith("ref: refs/heads/") else ""
+        rows.setdefault(path_key(path), RawWorktree(path, branch=branch, is_main=main, git_dir=directory))
+
+    if is_primary:
+        add(repo.root, common, main=True)
+    elif common.name.casefold() == ".git":
+        add(common.parent, common, main=True)
+    try:
+        entries = sorted((common / "worktrees").iterdir(), key=lambda item: item.name.casefold())
+    except OSError:
+        entries = ()
+    for entry in entries:
+        try:
+            pointer = (entry / "gitdir").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            continue
+        if pointer:
+            gitfile = Path(pointer)
+            if not gitfile.is_absolute():
+                gitfile = (entry / gitfile).resolve()
+            add(gitfile.parent, entry)
+    if path_key(repo.root) not in rows:
+        add(repo.root, git_dir, main=is_primary)
+    return tuple(rows.values())
+
+
 def primary_root(repo: Repository) -> Path:
     rows = list_raw_worktrees(repo)
     if not rows:
         raise GitFailure("仓库没有可用的工作区。")
     return rows[0].path
+
+
+def immediate_task_snapshots(repo: Repository) -> tuple[TaskSnapshot, ...]:
+    """Return task rows immediately without blocking on Git subprocesses."""
+    try:
+        rows = read_worktree_views(repo)
+    except (AttributeError, GitFailure, OSError):
+        rows = (RawWorktree(repo.root, is_main=True),)
+    stored = metadata_map(repo) if isinstance(getattr(repo, "git_dir", None), Path) else {}
+    snapshots: list[TaskSnapshot] = []
+    for raw in rows:
+        if raw.bare:
+            continue
+        meta = stored.get(path_key(raw.path))
+        missing = not raw.path.is_dir()
+        snapshots.append(TaskSnapshot(
+            path=raw.path, is_main=raw.is_main,
+            agent_id=meta.agent_id if meta else "",
+            module=meta.module if meta else "",
+            branch=raw.branch, loading=not missing, missing=missing,
+        ))
+    return tuple(snapshots)
 
 
 def metadata_map(repo: Repository) -> dict[str, WorktreeMetadata]:
@@ -212,24 +276,16 @@ def create_worktree(repo: Repository, profile: Collaborators, agent_id: str, mod
     return path
 
 
-def _task_changes(path: Path) -> tuple[object, tuple[str, ...]]:
-    worktree = Repository.open(path)
-    state = worktree.state()
-    files = tuple(dict.fromkeys(item for change in state.changes for item in change.paths))
-    return state, files
-
-
 def _ahead_behind(path: Path, baseline_ref: str, baseline_oid: str, head: str) -> tuple[int, int]:
     if not head:
         return 0, 0
     base = baseline_ref or baseline_oid
     if not base:
         return 0, 0
-    result = _run(path, "rev-parse", "--verify", f"{base}^{{commit}}", allowed=(0, 128))
-    if result.code:
+    if base == head:
         return 0, 0
-    counts = _run(path, "rev-list", "--left-right", "--count", f"{result.stdout.strip()}...{head}",
-                  allowed=(0, 128)).stdout.split()
+    counts = _run(path, "rev-list", "--left-right", "--count", f"{base}^{{commit}}...{head}",
+                  "--", allowed=(0, 128)).stdout.split()
     if len(counts) != 2:
         return 0, 0
     return int(counts[1]), int(counts[0])
@@ -242,51 +298,116 @@ def _changed_between(path: Path, first: str, second: str) -> set[str]:
     return {item for item in output.split("\0") if item}
 
 
-def task_snapshots(repo: Repository, profile: Collaborators,
-                   pending: dict[str, tuple[tuple[str, int], ...]] | None = None) -> tuple[TaskSnapshot, ...]:
+@dataclass(frozen=True)
+class TaskState:
+    snapshot: TaskSnapshot
+    metadata: WorktreeMetadata | None = None
+    repo: Repository | None = None
+    work: WorkState | None = None
+
+
+def _parallel_read(read, items):
+    if len(items) < 2:
+        return tuple(map(read, items))
+    with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+        return tuple(pool.map(read, items))
+
+
+def task_states(repo: Repository, current_work: WorkState | None = None, *,
+                cancelled: Callable[[], bool] = lambda: False) -> tuple[TaskState, ...]:
+    if cancelled():
+        return ()
     rows = list_raw_worktrees(repo)
     stored = metadata_map(repo)
-    snapshots: list[TaskSnapshot] = []
-    path_sets: list[set[str]] = []
-    for raw in rows:
-        if raw.bare:
-            continue
-        meta = stored.get(path_key(raw.path))
-        agent_id = meta.agent_id if meta else ""
-        module = meta.module if meta else ""
-        branch = raw.branch or (meta.branch if meta else "")
-        base_ref = meta.baseline_ref if meta else ""
-        base_oid = meta.baseline_oid if meta else ""
-        common = dict(path=raw.path, is_main=raw.is_main, agent_id=agent_id, module=module,
-                      branch=branch, head=raw.head,
-                      pending=(pending or {}).get(path_key(raw.path), ()))
-        if not raw.path.exists():
-            snapshots.append(TaskSnapshot(**common, missing=True, error="worktree 目录不存在"))
-            path_sets.append(set())
-            continue
+    current_key = path_key(repo.root)
+    common = common_git_dir(repo)
+    directories = {path_key(row.path): row for row in read_worktree_views(repo)}
+
+    def read(raw: RawWorktree) -> TaskState:
+        key = path_key(raw.path)
+        meta = stored.get(key)
+        row = TaskSnapshot(raw.path, raw.is_main, meta.agent_id if meta else "",
+                           meta.module if meta else "", raw.branch)
+        if cancelled():
+            return TaskState(row, meta)
+        if not raw.path.is_dir():
+            return TaskState(replace(row, missing=True), meta)
         try:
-            state, uncommitted = _task_changes(raw.path)
-            path_sets.append(set(uncommitted))
-            head = state.head.oid or raw.head
-            changed = len(state.changes)
-            unresolved = any(change.conflicted for change in state.changes) or bool(state.operation)
-            ahead, behind = (0, 0) if raw.is_main else _ahead_behind(raw.path, base_ref, base_oid, head)
-            latest = _run(raw.path, "log", "-1", "--format=%s", head, allowed=(0, 128)).stdout.strip() if head else ""
-            snapshots.append(TaskSnapshot(
-                **{**common, "head": head}, changed=changed, clean=not state.changes,
-                conflict=unresolved, unresolved=unresolved, ahead=ahead, behind=behind, latest=latest,
-            ))
+            if key == current_key:
+                tree = repo
+            elif raw.is_main:
+                tree = Repository(raw.path, common)
+            else:
+                # Only use known Git directories from the linked-worktree registry.
+                registered = directories.get(key)
+                tree = (Repository(raw.path, registered.git_dir) if registered and registered.git_dir
+                        else Repository.open(raw.path))
+            reuse = (key == current_key and current_work is not None
+                     and (current_work.head.branch or "") == raw.branch
+                     and (current_work.head.oid or "") == (raw.head if raw.head.strip("0") else ""))
+            work = current_work if reuse else tree.state()
+        except (GitFailure, OSError) as error:
+            return TaskState(replace(row, error=str(error)), meta)
+        unresolved = bool(work.operation) or any(change.conflicted for change in work.changes)
+        return TaskState(replace(row, branch=work.head.branch or "", head=work.head.oid or "",
+                                 changed=len(work.changes), clean=not work.changes,
+                                 conflict=unresolved, unresolved=unresolved), meta, tree, work)
+
+    return _parallel_read(read, [raw for raw in rows if not raw.bare])
+
+
+def task_commit_details(repo: Repository, states: tuple[TaskState, ...],
+                        known_subjects: dict[str, str] | None = None, *,
+                        cancelled: Callable[[], bool] = lambda: False) -> tuple[TaskSnapshot, ...]:
+    if cancelled():
+        return ()
+    subjects = dict(known_subjects or {})
+    heads = tuple(dict.fromkeys(state.snapshot.head for state in states
+                                if state.snapshot.head and state.snapshot.head not in subjects))
+    title_error = ""
+    if heads:
+        try:
+            output = _run(repo.root, "log", "--no-walk=unsorted", "--no-notes", "--no-show-signature",
+                          "--format=%H%x00%s", "--stdin", "--", input_data=_revision_input(heads),
+                          purpose="无法读取任务最近提交。").stdout
+            for line in output.split("\n"):
+                oid, sep, subject = line.partition("\0")
+                if sep:
+                    subjects[oid] = subject.rstrip("\r")
         except GitFailure as error:
-            snapshots.append(TaskSnapshot(**common, missing=True, error=str(error)))
-            path_sets.append(set())
+            title_error = str(error)
+
+    def read(state: TaskState) -> TaskSnapshot:
+        row, meta = state.snapshot, state.metadata
+        if not row.head:
+            return row
+        row = replace(row, latest=subjects.get(row.head, ""), error="" if row.head in subjects else title_error)
+        if cancelled() or row.is_main or meta is None:
+            return row
+        try:
+            ahead, behind = _ahead_behind(repo.root, meta.baseline_ref, meta.baseline_oid, row.head)
+        except GitFailure as error:
+            return replace(row, error=str(error))
+        return replace(row, ahead=ahead, behind=behind)
+
+    return _parallel_read(read, states)
+
+
+def task_conflicts(snapshots: tuple[TaskSnapshot, ...], states: tuple[TaskState, ...], *,
+                   cancelled: Callable[[], bool] = lambda: False) -> tuple[TaskSnapshot, ...]:
+    path_sets = [{path for change in state.work.changes for path in change.paths} if state.work else set()
+                 for state in states]
     conflict_paths: dict[int, set[str]] = {index: set() for index in range(len(snapshots))}
     conflict_with: dict[int, set[str]] = {index: set() for index in range(len(snapshots))}
     for left in range(len(snapshots)):
         for right in range(left + 1, len(snapshots)):
+            if cancelled():
+                return snapshots
             first, second = snapshots[left], snapshots[right]
             if first.missing or second.missing or not first.head or not second.head:
                 continue
-            base = _run(first.path, "merge-base", first.head, second.head, allowed=(0, 1, 128)).stdout.strip()
+            base = first.head if first.head == second.head else _run(
+                first.path, "merge-base", first.head, second.head, allowed=(0, 1, 128)).stdout.strip()
             if not base:
                 continue
             left_files = _changed_between(first.path, base, first.head) | path_sets[left]
@@ -302,9 +423,18 @@ def task_snapshots(repo: Repository, profile: Collaborators,
     result: list[TaskSnapshot] = []
     for index, snapshot in enumerate(snapshots):
         overlap = tuple(sorted(conflict_paths[index]))
-        result.append(replace(snapshot, conflict=snapshot.conflict or bool(overlap),
+        result.append(replace(snapshot, conflict=snapshot.unresolved or bool(overlap),
                               conflict_paths=overlap, conflict_with=tuple(sorted(conflict_with[index]))))
     return tuple(result)
+
+
+def task_snapshots(repo: Repository, profile: Collaborators,
+                   pending: dict[str, tuple[tuple[str, int], ...]] | None = None) -> tuple[TaskSnapshot, ...]:
+    states = task_states(repo)
+    snapshots = task_commit_details(repo, states)
+    if pending:
+        snapshots = tuple(replace(row, pending=pending.get(row.key, ())) for row in snapshots)
+    return task_conflicts(snapshots, states)
 
 
 def assign_worktree(repo: Repository, profile: Collaborators, path: str | Path, agent_id: str,

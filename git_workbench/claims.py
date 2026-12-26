@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .collaboration import Collaborators
-from .gitrepo import FileChange, GitFailure, Repository
+from .gitrepo import FileChange, GitFailure, Repository, WorkState
 from .local_state import load_state, path_key, update_state
 from .worktrees import primary_root
 
@@ -86,8 +86,9 @@ class ClaimStore:
             raise GitFailure(f"找不到 Agent：{agent_id or '未填写'}。")
         return agent
 
-    def _current(self) -> tuple[str, str, tuple[FileChange, ...]]:
-        state = self.repo.state()
+    def _current(self, state: WorkState | None = None) -> tuple[str, str, tuple[FileChange, ...]]:
+        if state is None:
+            state = self.repo.state()
         if not state.head.branch:
             raise GitFailure("请先切换到本地任务分支，再登记文件。")
         return state.head.branch, path_key(self.repo.root), state.changes
@@ -128,9 +129,11 @@ class ClaimStore:
         update_state(self.repo, save)
         return tuple(records)
 
-    def validate_current(self) -> tuple[tuple[Claim, ...], tuple[str, ...]]:
-        branch, workspace, changes = self._current()
+    def validate_current(self, *, state: WorkState | None = None) -> tuple[tuple[Claim, ...], tuple[str, ...]]:
         stored = [Claim.decode(item) for item in load_state(self.repo)["claims"] if isinstance(item, dict)]
+        if not stored:
+            return (), ()
+        branch, workspace, changes = self._current(state)
         if not any(claim.workspace == workspace and claim.branch == branch for claim in stored):
             return (), ()
         changed_paths = {path for change in changes for path in change.paths}
@@ -164,8 +167,8 @@ class ClaimStore:
         update_state(self.repo, save)
         return tuple(active), tuple(invalidated)
 
-    def pending_state(self) -> tuple[tuple[tuple[str, int], ...], tuple[str, ...]]:
-        active, invalidated = self.validate_current()
+    def pending_state(self, *, state: WorkState | None = None) -> tuple[tuple[tuple[str, int], ...], tuple[str, ...]]:
+        active, invalidated = self.validate_current(state=state)
         counts: dict[str, int] = {}
         for claim in active:
             counts[claim.agent_id] = counts.get(claim.agent_id, 0) + 1
@@ -221,9 +224,11 @@ class ClaimStore:
         return removed
 
     def clear_committed(self, paths: tuple[str, ...]) -> None:
+        stored = [Claim.decode(item) for item in load_state(self.repo)["claims"] if isinstance(item, dict)]
+        if not stored:
+            return
         branch, workspace, _ = self._current()
         committed = set(paths)
-        stored = [Claim.decode(item) for item in load_state(self.repo)["claims"] if isinstance(item, dict)]
         if not any(claim.workspace == workspace and claim.branch == branch and claim.path in committed
                    for claim in stored):
             return
@@ -262,7 +267,10 @@ class ClaimStore:
         return removed
 
     def has_current(self) -> bool:
+        claims = load_state(self.repo)["claims"]
+        if not claims:
+            return False
         branch, workspace, _ = self._current()
         return any(isinstance(item, dict) and str(item.get("branch", "")) == branch
                    and str(item.get("workspace", workspace)) == workspace
-                   for item in load_state(self.repo)["claims"])
+                   for item in claims)

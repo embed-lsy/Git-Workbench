@@ -95,6 +95,10 @@ class TaskPanel(QWidget):
                 status.append("Git 冲突")
             elif snapshot.conflict:
                 status.append("路径冲突")
+            elif snapshot.loading:
+                status.append("正在读取准确信息…")
+            elif snapshot.error and not snapshot.head:
+                status.append("读取失败")
             elif snapshot.clean:
                 status.append("干净")
             else:

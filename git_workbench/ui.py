@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
+from threading import Event
 from time import monotonic
 
 from PySide6.QtCore import QDir, QEvent, QSettings, QSignalBlocker, QSize, QThreadPool, QTimer, Qt, Slot
@@ -25,7 +26,7 @@ from .commit_dialog import CommitDialog
 from .files_page import FilesPage
 from .gitrepo import FileChange, GitFailure, GitTimeout, NotRepository, PushContext, Remote, Repository, Snapshot
 from .icons import application_icon, file_icon, toolbar_icon
-from .local_state import path_key
+from .local_state import load_state, path_key
 from .motion import PageReveal
 from .recent_projects import RecentProjects, project_path_key
 from .remote_dialogs import PullDialog, PushDialog, RemoteDialog
@@ -36,8 +37,8 @@ from .widgets import (
     button, collaborator_graph_rows, dark_palette, dialog_buttons, graph_rows, icon_label, label, panel, section_title,
 )
 from .worktrees import (
-    TaskSnapshot, assign_worktree, cleanup_worktree, create_worktree, list_raw_worktrees,
-    metadata_map, primary_root, remove_agent_assignments, sync_identities, task_snapshots,
+    TaskSnapshot, assign_worktree, cleanup_worktree, create_worktree, immediate_task_snapshots,
+    metadata_map, remove_agent_assignments, sync_identities, task_commit_details, task_conflicts, task_states,
 )
 
 
@@ -105,6 +106,10 @@ class Workbench(QMainWindow):
         self._sidebar_width = 290
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
+        self._scan_pool = QThreadPool(self)
+        self._scan_pool.setMaxThreadCount(2)
+        self._scan_request = None
+        self._scan_epoch = None
         self._open_pool = QThreadPool(self)
         self._open_pool.setMaxThreadCount(1)
         self._remote_pool = QThreadPool(self)
@@ -115,9 +120,9 @@ class Workbench(QMainWindow):
         self._sound_pool.setMaxThreadCount(1)
         self._sound_generation = 0
         self._task_snapshots: tuple[TaskSnapshot, ...] = ()
-        self._tasks_loading = False
+        self._task_request = None
         self._task_pool = QThreadPool(self)
-        self._task_pool.setMaxThreadCount(1)
+        self._task_pool.setMaxThreadCount(2)
 
         self.setWindowTitle("Git 工作台")
         self.setWindowIcon(application_icon())
@@ -994,6 +999,7 @@ class Workbench(QMainWindow):
         if self._busy:
             return
         self._epoch += 1
+        self._cancel_task_refresh()
         self._busy = True
         if not self._remote_operation:
             self.remote_feedback.hide()
@@ -1145,13 +1151,20 @@ class Workbench(QMainWindow):
                          and project_path_key(self._unverified_folder) == project_path_key(repo.root))
             self._unverified_folder = None
             self.repo = repo
+            if self._scan_request is not None:
+                self._scan_request.set()
+                self._scan_request = None
+            self._polling = False
             self.limit = _HISTORY_PAGE
             self.data = None
             self._scan_failed = False
             self._refresh_after = 0.0
             self.collaborators = self.recent_projects.collaborators_for(self.repo.root)
-            self._task_snapshots = ()
-            self.task_panel.set_tasks((), self.collaborators, self.repo.root)
+            try:
+                self._task_snapshots = immediate_task_snapshots(repo)
+            except (GitFailure, OSError, ValueError):
+                self._task_snapshots = (TaskSnapshot(repo.root, True, loading=True),)
+            self._apply_current_task_state()
             self._rebuild_role_chips()
             self._restore_refresh_pending = False
             self._history_target = None
@@ -1192,41 +1205,114 @@ class Workbench(QMainWindow):
             if not saved:
                 message += " · 最近项目保存失败"
             self._set_notice(message, fail=not saved, success=saved)
-            QTimer.singleShot(0, self._refresh_tasks)
 
         self._action(heading, get_repo, done, failed=failed, pool=self._open_pool)
 
+    def _cancel_task_refresh(self):
+        if self._task_request is not None:
+            self._task_request.set()
+            self._task_request = None
+
     def _refresh_tasks(self):
-        if self.repo is None or self._tasks_loading or self._busy:
+        if self.repo is None or self._task_request is not None or self._busy:
             return
         repo, profile, epoch = self.repo, self.collaborators, self._epoch
-        self._tasks_loading = True
+        request = self._task_request = Event()
+        previous = self.data if self._scan_epoch == epoch else None
+        pending = {}
+        remaining = 1
 
-        def work():
-            if not Path(repo.root).is_dir():
-                return (), ()
-            try:
-                primary = Repository.open(primary_root(repo))
-                pending, invalidated = ClaimStore(primary, profile).pending_state()
-                snapshots = task_snapshots(repo, profile, {path_key(primary.root): pending})
-            except GitFailure:
-                return (), ()
-            return snapshots, invalidated
+        def active():
+            return request is self._task_request and epoch == self._epoch
 
-        def done(result, error):
-            self._tasks_loading = False
-            if error is not None or repo is not self.repo or epoch != self._epoch:
-                return
-            snapshots, invalidated = result
-            self._task_snapshots = snapshots
+        def publish(rows):
+            self._task_snapshots = tuple(replace(row, pending=pending.get(row.key, ())) for row in rows)
             self._apply_current_task_state()
-            if invalidated:
-                self._set_notice("部分文件登记已自动失效：" + "；".join(invalidated), fail=True)
 
-        self._submit(work, done, pool=self._task_pool)
+        def finish():
+            nonlocal remaining
+            remaining -= 1
+            if not remaining:
+                self._task_request = None
+
+        def read_claims(primary):
+            if request.is_set():
+                return (), ()
+            claims = load_state(primary.repo)["claims"]
+            branch = primary.work.head.branch
+            if not branch or not any(isinstance(claim, dict) and claim.get("workspace") == primary.snapshot.key
+                                     and claim.get("branch") == branch for claim in claims):
+                return (), ()
+            # A cached workspace scan can precede changes made by another process.
+            state = primary.work if previous is None or primary.repo is not repo else None
+            return ClaimStore(primary.repo, profile).pending_state(state=state)
+
+        def claims_done(primary, result, error):
+            if not active():
+                return
+            if error is None:
+                counts, invalidated = result
+                pending[primary.snapshot.key] = counts
+                publish(self._task_snapshots)
+                if invalidated:
+                    self._set_notice("部分文件登记已自动失效：" + "；".join(invalidated), fail=True)
+            finish()
+
+        def states_done(states, error):
+            nonlocal remaining
+            if not active():
+                return
+            if error is not None:
+                self._task_snapshots = tuple(replace(row, loading=False, error=str(error)) if row.loading else row
+                                             for row in self._task_snapshots)
+                self._apply_current_task_state()
+                finish()
+                return
+            old = {row.key: row for row in self._task_snapshots}
+            for state in states:
+                if state.snapshot.key in old:
+                    pending[state.snapshot.key] = old[state.snapshot.key].pending
+            publish(tuple(state.snapshot for state in states))
+
+            def conflicts_done(rows, error):
+                if active():
+                    if error is None:
+                        publish(rows)
+                    finish()
+
+            def details_done(rows, error):
+                if not active():
+                    return
+                if error is not None:
+                    finish()
+                    return
+                publish(rows)
+                if sum(bool(row.head) for row in rows) < 2:
+                    finish()
+                    return
+                self._submit(lambda: task_conflicts(rows, states, cancelled=request.is_set),
+                             conflicts_done, pool=self._task_pool)
+
+            subjects = {commit.oid: commit.subject for commit in self.data.history} if self.data else {}
+            self._submit(lambda: task_commit_details(repo, states, subjects, cancelled=request.is_set),
+                         details_done, priority=1, pool=self._task_pool)
+            primary = next((state for state in states if state.snapshot.is_main and state.work is not None), None)
+            if primary is not None:
+                remaining += 1
+                self._submit(lambda: read_claims(primary), lambda value, err: claims_done(primary, value, err),
+                             pool=self._task_pool)
+
+        self._submit(lambda: task_states(repo, previous.work if previous else None, cancelled=request.is_set),
+                     states_done, priority=1, pool=self._task_pool)
 
     def _apply_current_task_state(self):
-        if self.repo is None or self.data is None:
+        if self.repo is None:
+            return
+        if self.data is None:
+            self.task_panel.set_tasks(self._task_snapshots, self.collaborators, self.repo.root)
+            self._mark_occupied_branches()
+            key = path_key(self.repo.root)
+            self._show_task_notice(next((row for row in self._task_snapshots if row.key == key), None))
             return
         work = self.data.work
         key = path_key(self.repo.root)
@@ -1234,16 +1320,25 @@ class Workbench(QMainWindow):
         current = None
         for snapshot in self._task_snapshots:
             if snapshot.key == key:
+                unresolved = any(change.conflicted for change in work.changes) or bool(work.operation)
+                same_head = snapshot.head == (work.head.oid or "")
                 snapshot = replace(
-                    snapshot, head=work.head.oid, branch=work.head.branch or snapshot.branch,
+                    snapshot, head=work.head.oid or "", branch=work.head.branch or "",
                     changed=len(work.changes), clean=not work.changes,
-                    unresolved=any(change.conflicted for change in work.changes) or bool(work.operation),
-                    conflict=snapshot.conflict or any(change.conflicted for change in work.changes),
+                    unresolved=unresolved, conflict=unresolved or (same_head and bool(snapshot.conflict_paths)),
+                    conflict_paths=snapshot.conflict_paths if same_head else (),
+                    conflict_with=snapshot.conflict_with if same_head else (),
+                    latest=next((commit.subject for commit in self.data.history if commit.oid == work.head.oid),
+                                snapshot.latest if same_head else ""),
+                    loading=False,
                 )
                 current = snapshot
             snapshots.append(snapshot)
         self.task_panel.set_tasks(tuple(snapshots), self.collaborators, self.repo.root)
         self._mark_occupied_branches()
+        self._show_task_notice(current)
+
+    def _show_task_notice(self, current):
         if current is not None and current.conflict:
             if current.unresolved:
                 text = "当前工作区存在 Git 冲突。请先解决冲突再继续操作。"
@@ -1281,16 +1376,22 @@ class Workbench(QMainWindow):
         if self._remotes is None or active == _REMOTES:
             self._refresh_remotes()
         self._polling = True
+        request = self._scan_request = Event()
         if self._scan_failed:
             self.sync_label.setText("正在重试…")
 
         def scan():
+            if request.is_set():
+                return None
             snapshot = repo.snapshot(previous, limit)
             change = next((item for item in snapshot.work.changes if item.path == current_path), None)
             stamp = (current_path, repo.file_stamp(change)) if change else None
             return snapshot, stamp
 
         def done(result, error):
+            if request is not self._scan_request:
+                return
+            self._scan_request = None
             self._polling = False
             if repo is not self.repo or epoch != self._epoch:
                 self.refresh()
@@ -1312,11 +1413,12 @@ class Workbench(QMainWindow):
                 if self._scan_failed:
                     self._set_notice("已重新连接到仓库")
                 snapshot, stamp = result
+                self._scan_epoch = epoch
                 self._apply_scan(snapshot, stamp)
             if self.limit != limit:
                 self.refresh()
 
-        self._submit(scan, done)
+        self._submit(scan, done, priority=1, pool=self._scan_pool)
 
     def _apply_scan(self, snapshot, stamp):
         previous = self.data
@@ -1433,7 +1535,7 @@ class Workbench(QMainWindow):
         current = path_key(self.repo.root)
         occupied = {
             snapshot.branch: snapshot for snapshot in self._task_snapshots
-            if not snapshot.is_main and snapshot.branch and snapshot.key != current
+            if not snapshot.missing and snapshot.branch and snapshot.key != current
         }
         for index in range(self.branches.count()):
             row = self.branches.item(index)
@@ -2231,7 +2333,7 @@ class Workbench(QMainWindow):
     def _switch_branch(self):
         repo, head, branch = self.repo, self.data.work.head, self._branch()
         occupied = next((snapshot for snapshot in self._task_snapshots
-                         if not snapshot.is_main and snapshot.branch == branch.name
+                         if not snapshot.missing and snapshot.branch == branch.name
                          and snapshot.key != path_key(repo.root)), None)
         if occupied is not None:
             self._set_notice(f"{branch.name} 正在 worktree 中检出，已打开 {occupied.path.name}", success=True)
@@ -2477,4 +2579,9 @@ class Workbench(QMainWindow):
             event.ignore()
         else:
             self.timer.stop()
+            self.task_timer.stop()
+            self._cancel_task_refresh()
+            if self._scan_request is not None:
+                self._scan_request.set()
+                self._scan_request = None
             super().closeEvent(event)

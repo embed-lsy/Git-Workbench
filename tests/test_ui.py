@@ -26,7 +26,7 @@ from git_workbench.recent_projects import RecentProjects
 from git_workbench.remote_dialogs import RemoteDialog
 from git_workbench.ui import Workbench
 from git_workbench.widgets import DiffView
-from git_workbench.worktrees import TaskSnapshot
+from git_workbench.worktrees import TaskSnapshot, TaskState
 
 
 def commit(digit, subject, *parents):
@@ -50,6 +50,7 @@ class UserFlowTests(unittest.TestCase):
         self.window.show()
         self.repo = Mock(spec=Repository)
         self.repo.root = Path("firmware-demo")
+        self.repo.git_dir = self.repo.root / ".git"
         self.repo.remotes.return_value = ()
         self.repo.snapshot.side_effect = lambda *_: self.snapshot
         self.repo.file_diff.side_effect = lambda _: self.preview
@@ -60,7 +61,9 @@ class UserFlowTests(unittest.TestCase):
 
     def close_window(self):
         self.window.timer.stop()
+        self.window.task_timer.stop()
         self.window._open_pool.waitForDone()
+        self.window._scan_pool.waitForDone()
         self.window._pool.waitForDone()
         self.window._remote_pool.waitForDone()
         self.window._statistics_pool.waitForDone()
@@ -68,6 +71,8 @@ class UserFlowTests(unittest.TestCase):
         self.app.processEvents()
         self.window.close()
         self.window._pool.waitForDone()
+        self.window._task_pool.waitForDone()
+        self.app.processEvents()
 
     def show_state(self, name, history, changes=(), preview=""):
         head = Head(name, history[0].oid)
@@ -355,14 +360,15 @@ class UserFlowTests(unittest.TestCase):
             with patch.object(Repository, "open", return_value=other):
                 self.window.open_repo(other.root)
                 self.wait_for(lambda: self.window.repo is other, "open another project while old refresh waits")
-            self.assertIsNone(self.window.data)
+            self.wait_for(lambda: self.window.data is self.snapshot, "load new status before old refresh returns")
             self.assertEqual(self.window.files.topLevelItemCount(), 0)
-            self.assertEqual(self.window.history.topLevelItemCount(), 0)
-            self.assertNotIn("aaaaaaaa", self.window.head_badge.text())
+            self.assertIn("HEAD bbbbbbbb", self.window.head_badge.text())
         finally:
             release.set()
 
-        self.wait_for(lambda: self.window.data is self.snapshot, "load the new project's Git status")
+        self.window._scan_pool.waitForDone()
+        self.app.processEvents()
+        self.assertIs(self.window.data, self.snapshot)
         self.assertIn("HEAD bbbbbbbb", self.window.head_badge.text())
 
     def test_switching_branch_owned_by_worktree_opens_that_worktree(self):
@@ -390,6 +396,52 @@ class UserFlowTests(unittest.TestCase):
             self.window._switch_branch()
             open_repo.assert_called_once_with(worktree_path)
         self.repo.switch_branch.assert_not_called()
+
+    def test_new_task_status_appears_while_old_project_details_wait(self):
+        self.window.timer.stop()
+        self.window.task_timer.stop()
+        old = self.repo
+        new = Mock(spec=Repository)
+        new.root = old.root.with_name("new-project")
+        self.show_state("main", (commit("a", "old project"),), (FileChange("old.c", working="M"),))
+        new.snapshot.return_value = replace(
+            self.snapshot, work=WorkState(Head("new", "b" * 40), (FileChange("new.c", working="M"),)),
+        )
+        started, release = Event(), Event()
+
+        def rows(repo):
+            branch = "old" if repo is old else "new"
+            return (TaskSnapshot(repo.root, True, branch=branch, loading=True),)
+
+        def states(repo, *_args, **_kwargs):
+            row = rows(repo)[0]
+            return (TaskState(replace(row, loading=False, changed=1, clean=False)),)
+
+        def details(repo, states, *_args, **_kwargs):
+            if repo is old:
+                started.set()
+                if not release.wait(8):
+                    raise AssertionError("The test did not release old task details")
+            return (replace(states[0].snapshot, latest=repo.root.name),)
+
+        with (
+            patch.object(Repository, "open", side_effect=[old, new]),
+            patch("git_workbench.ui.immediate_task_snapshots", side_effect=rows),
+            patch("git_workbench.ui.task_states", side_effect=states),
+            patch("git_workbench.ui.task_commit_details", side_effect=details),
+        ):
+            try:
+                self.window.open_repo(old.root)
+                self.wait_for(started.is_set, "start delayed task details")
+                self.assertIn("有改动 1", self.window.task_panel.tree.topLevelItem(0).text(1))
+                self.window.open_repo(new.root)
+                self.wait_for(lambda: self.window._task_snapshots[0].latest == new.root.name,
+                              "publish new task details while old project waits")
+            finally:
+                release.set()
+            self.window._task_pool.waitForDone()
+            self.app.processEvents()
+            self.assertEqual(self.window._task_snapshots[0].latest, new.root.name)
 
     def test_open_commit_external_refresh_and_restore_through_window(self):
         path = "firmware/driver.c"

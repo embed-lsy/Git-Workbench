@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, TypeVar
 
-from .gitrepo import GitFailure, Repository, _run
+from .gitrepo import GitFailure, Repository
 
 
 T = TypeVar("T")
@@ -19,12 +19,19 @@ def path_key(path: str | Path) -> str:
 
 
 def common_git_dir(repo: Repository) -> Path:
-    if not Path(repo.root).is_dir():
-        raise GitFailure("仓库目录不存在。")
-    result = _run(repo.root, "rev-parse", "--git-common-dir", purpose="无法读取仓库的本地 Git 信息目录。")
-    candidate = Path(result.stdout.strip())
+    git_dir = Path(repo.git_dir)
+    pointer = git_dir / "commondir"
+    try:
+        value = pointer.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return git_dir.resolve()
+    except (OSError, UnicodeError) as error:
+        raise GitFailure("无法读取仓库的本地 Git 信息目录。", str(error)) from error
+    if not value:
+        raise GitFailure("仓库的 commondir 文件为空。")
+    candidate = Path(value)
     if not candidate.is_absolute():
-        candidate = repo.root / candidate
+        candidate = git_dir / candidate
     return candidate.resolve()
 
 
