@@ -1,5 +1,5 @@
 from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPointF, QRectF, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractScrollArea, QComboBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QListWidget,
     QSplitter, QTableView, QVBoxLayout, QWidget,
@@ -80,17 +80,11 @@ class CommitTrend(QWidget):
                     self._bars.append((block, week, role, count))
                     y -= height
             if segments:
-                stack = QRectF(x - bar_width / 2, y, bar_width, graph.bottom() - y)
-                outline = QPainterPath()
-                outline.addRoundedRect(stack, 4, 4)
-                painter.save()
-                painter.setClipPath(outline)
-                for block, role in segments:
+                for index, (block, role) in enumerate(segments):
                     painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(QColor(self.colors[role]))
-                    # Slight overlap hides antialiasing seams between adjacent segments.
-                    painter.drawRect(block.adjusted(0, 0, 0, 0.6))
-                painter.restore()
+                    # Overlap the segment above onto the one below to hide antialiasing seams.
+                    painter.drawRect(block if index == 0 else block.adjusted(0, 0, 0, 0.6))
             if index % label_step == 0:
                 first, _ = self._ranges[week]
                 painter.setPen(QColor("#a7a7a7"))
