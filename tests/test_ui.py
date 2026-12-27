@@ -243,6 +243,33 @@ class UserFlowTests(unittest.TestCase):
         self.wait_for(lambda: not window.statistics._reveal.running(), "statistics reveal finished")
         self.assertFalse(any(child.graphicsEffect() for child in window.findChildren(QWidget)))
 
+    def test_statistics_incrementally_reads_new_commits_from_cache(self):
+        window = self.window
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-stats-incremental-")
+        self.addCleanup(temporary.cleanup)
+        self.repo.root = Path(temporary.name)
+        day = date.today().isoformat()
+        first = replace(commit("a", "first"), date=day)
+        second = replace(commit("b", "second", first), date=day)
+        self.repo.commit_activity.return_value = (CommitActivity(first, ("src/a.c",)),)
+        self.show_state("main", (first,))
+        with patch.object(Repository, "open", return_value=self.repo):
+            window.open_repo(self.repo.root)
+            self.wait_for(lambda: window.data is not None, "load repository state")
+        window._select_editor_tab(5)
+        self.wait_for(lambda: window.statistics.report is not None, "initial statistics")
+        self.repo.commit_activity.reset_mock()
+        self.repo.commit_activity.return_value = (CommitActivity(second, ("src/b.c",)),)
+        self.show_state("main", (second, first))
+        window.refresh(force=True)
+        self.wait_for(lambda: any(call.kwargs.get("cached_tips") == (first.oid,)
+                                  for call in self.repo.commit_activity.call_args_list),
+                      "incremental statistics read")
+        self.wait_for(lambda: window.statistics.report is not None
+                      and any(entry.activity.commit.oid == second.oid
+                              for entry in window.statistics.report.ordinary),
+                      "updated statistics report")
+
     def test_recent_project_files_open_before_git_verification_and_survive_retry(self):
         temporary = tempfile.TemporaryDirectory(prefix="workbench-recent-timeout-")
         self.addCleanup(temporary.cleanup)

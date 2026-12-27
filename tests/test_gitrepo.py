@@ -303,6 +303,97 @@ class RepositoryTests(RepositoryFixture, unittest.TestCase):
         self.assertTrue(advanced.more_history)
         self.assertEqual([commit.oid for commit in self.repo.snapshot(advanced, 2).history], [new, base])
 
+    def test_snapshot_incrementally_reads_new_commits_and_refreshes_decorations(self):
+        self.write("driver.c", "base")
+        base = self.commit("base")
+        initial = self.repo.snapshot(None, 20)
+        self.assertEqual(initial.history[0].refs, "HEAD -> main")
+        self.git("tag", "-a", "v1", "-m", "release", base)
+        self.write("driver.c", "next")
+        new = self.commit("next")
+        with patch.object(self.repo, "_history", side_effect=AssertionError("full history reload")):
+            advanced = self.repo.snapshot(initial, 20)
+        self.assertEqual([item.oid for item in advanced.history], [new, base])
+        self.assertEqual(advanced.history[0].refs, "HEAD -> main")
+        self.assertEqual(advanced.history[1].refs, "tag: v1")
+        self.assertFalse(advanced.more_history)
+        self.assertEqual(advanced.history, self.repo.snapshot(None, 20).history)
+
+    def test_snapshot_incremental_branch_switch_and_new_branch_decorations(self):
+        self.write("driver.c", "base")
+        base = self.commit("base")
+        self.git("switch", "-c", "feature")
+        self.write("driver.c", "feature")
+        feature = self.commit("feature")
+        self.git("switch", "main")
+        first = self.repo.snapshot(None, 20)
+        self.git("branch", "topic", base)
+        self.git("switch", "feature")
+        with patch.object(self.repo, "_history", side_effect=AssertionError("full history reload")):
+            switched = self.repo.snapshot(first, 20)
+        self.assertEqual(switched.history, self.repo.snapshot(None, 20).history)
+        refs = {item.oid: item.refs for item in switched.history}
+        self.assertEqual(refs[feature], "HEAD -> feature")
+        self.assertEqual(refs[base], "topic, main")
+
+    def test_snapshot_incremental_falls_back_after_rewind(self):
+        self.write("driver.c", "one")
+        first = self.commit("one")
+        self.write("driver.c", "two")
+        self.commit("two")
+        initial = self.repo.snapshot(None, 20)
+        self.git("reset", "--hard", first)
+        reverted = self.repo.snapshot(initial, 20)
+        self.assertEqual([item.oid for item in reverted.history], [first])
+        self.assertEqual(reverted.history[0].refs, "HEAD -> main")
+
+    def test_commit_activity_incremental_reuses_cache_and_falls_back_on_rewind(self):
+        self.write("src/a.c", "a")
+        first = self.commit("one")
+        self.write("src/b.c", "b")
+        second = self.commit("two")
+        start, end = "2000-01-01", "2100-01-01"
+        rows = self.repo.commit_activity((second,), start, end)
+        self.assertEqual({row.commit.oid: row.files for row in rows},
+                         {first: ("src/a.c",), second: ("src/b.c",)})
+        self.write("src/c.c", "c")
+        third = self.commit("three")
+        with patch.object(self.repo, "_activity", wraps=self.repo._activity) as activity:
+            incremental = self.repo.commit_activity(
+                (third,), start, end, cached=rows, cached_tips=(second,), cached_start=start, cached_end=end,
+            )
+        self.assertEqual([call.args[0][0].oid for call in activity.call_args_list], [third])
+        full = self.repo.commit_activity((third,), start, end)
+        self.assertEqual({row.commit.oid: row.files for row in incremental},
+                         {row.commit.oid: row.files for row in full})
+        self.git("reset", "--hard", first)
+        reverted = self.repo.commit_activity(
+            (first,), start, end, cached=incremental, cached_tips=(third,), cached_start=start, cached_end=end,
+        )
+        self.assertEqual([row.commit.oid for row in reverted], [first])
+
+    def test_commit_activity_incremental_handles_merge_from_new_branch(self):
+        self.write("src/a.c", "a")
+        base = self.commit("base")
+        self.git("switch", "-c", "topic")
+        self.write("src/b.c", "b")
+        topic = self.commit("topic")
+        self.git("switch", "main")
+        self.write("src/c.c", "c")
+        main = self.commit("main")
+        start, end = "2000-01-01", "2100-01-01"
+        rows = self.repo.commit_activity((main,), start, end)
+        self.assertEqual({row.commit.oid for row in rows}, {base, main})
+        self.git("merge", "--no-ff", "-m", "merge topic", "topic")
+        merge = self.git("rev-parse", "HEAD")
+        incremental = self.repo.commit_activity(
+            (merge,), start, end, cached=rows, cached_tips=(main,), cached_start=start, cached_end=end,
+        )
+        full = self.repo.commit_activity((merge,), start, end)
+        self.assertEqual({row.commit.oid: row.files for row in incremental},
+                         {row.commit.oid: row.files for row in full})
+        self.assertIn(topic, {row.commit.oid for row in incremental})
+
 
 if __name__ == "__main__":
     unittest.main()

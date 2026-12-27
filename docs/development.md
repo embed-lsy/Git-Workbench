@@ -38,7 +38,7 @@ python -m unittest discover -s tests -v
 
 | 文件 | 覆盖范围 |
 | --- | --- |
-| `tests/test_gitrepo.py` | Git 启动环境、仓库读取、提交、分支、合并和恢复 |
+| `tests/test_gitrepo.py` | Git 启动环境、仓库读取、提交、分支、合并、恢复、增量历史和增量统计 |
 | `tests/test_project_sync.py` | 新建和初始化仓库、拉取与远程同步 |
 | `tests/test_push.py` | 推送选择、输出脱敏和错误处理 |
 | `tests/test_activity.py` | 协作者归类、`Assisted-by` 解析、共同提交和未标记统计、周范围与模块聚合 |

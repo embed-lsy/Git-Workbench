@@ -46,6 +46,10 @@ _REPO_ENV = (
 _DIFF_OPTIONS = ("--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short")
 _PATH_INPUT = ("--pathspec-from-file=-", "--pathspec-file-nul")
 _BRANCH_REMOTE_FORMAT = "%(upstream:remotename)%00%(upstream:remoteref)%00%(push:remotename)"
+_REF_FORMAT = (
+    "%(refname)%00%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)%00"
+    + _BRANCH_REMOTE_FORMAT
+)
 _OPERATION_MARKERS = (
     ("rebase-apply", "变基或应用补丁"), ("rebase-merge", "变基"),
     ("CHERRY_PICK_HEAD", "拣选提交"), ("REVERT_HEAD", "撤销提交"),
@@ -176,6 +180,11 @@ def _path_input(paths: tuple[str, ...]) -> bytes:
 
 def _revision_input(oids: tuple[str, ...]) -> bytes:
     return ("\n".join(oids) + "\n").encode("ascii")
+
+
+def _range_input(include: tuple[str, ...], exclude: tuple[str, ...] = ()) -> bytes:
+    lines = (*include, *(f"^{oid}" for oid in exclude))
+    return _revision_input(lines)
 
 
 def _preview(text: str) -> str:
@@ -367,6 +376,30 @@ class RestorePlan:
     files: tuple[tuple[str, str], ...]
 
 
+def _decorations(refs: tuple[tuple[str, str], ...], head: Head) -> dict[str, str]:
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    head_ref = f"refs/heads/{head.branch}" if head.branch else ""
+    for ref, oid in refs:
+        if ref.startswith("refs/heads/"):
+            label = ref.removeprefix("refs/heads/")
+        elif ref.startswith("refs/tags/"):
+            label = f"tag: {ref.removeprefix('refs/tags/')}"
+        else:
+            continue
+        if ref == head_ref and oid == head.oid:
+            continue
+        grouped.setdefault(oid, []).append((ref, label))
+    result = {
+        oid: ", ".join(label for _ref, label in sorted(items, reverse=True))
+        for oid, items in grouped.items()
+    }
+    if head.oid:
+        label = f"HEAD -> {head.branch}" if head.branch else "HEAD"
+        existing = result.get(head.oid, "")
+        result[head.oid] = f"{label}, {existing}" if existing else label
+    return result
+
+
 class Repository:
     def __init__(self, root: Path, git_dir: Path):
         self.root = root
@@ -446,7 +479,7 @@ class Repository:
     def snapshot(self, previous: Snapshot | None, limit: int) -> Snapshot:
         work = self.state()
         data = self._git(
-            "for-each-ref", f"--format=%(refname)%00%(objectname)%00{_BRANCH_REMOTE_FORMAT}", "refs/heads", "refs/tags",
+            "for-each-ref", f"--format={_REF_FORMAT}", "refs/heads", "refs/tags",
             purpose="无法读取分支和标签。",
         ).stdout
         rows = [line.split("\0") for line in data.splitlines() if line]
@@ -457,8 +490,58 @@ class Repository:
         if previous and (work.head, refs, limit) == (previous.work.head, previous.refs, previous.limit):
             return replace(previous, work=work, **routing)
         branches = tuple(Branch(ref[11:], oid) for ref, oid in refs if ref.startswith("refs/heads/"))
-        history = self._history(work.head.oid, limit + 1) if work.head.oid or refs else ()
-        return Snapshot(work, branches, refs, history[:limit], limit, len(history) > limit, **routing)
+        history = self._incremental_history(previous, work.head, refs, limit) if previous else None
+        if history is None:
+            full = self._history(work.head.oid, limit + 1) if work.head.oid or refs else ()
+            history = full[:limit], len(full) > limit
+        return Snapshot(work, branches, refs, history[0], limit, history[1], **routing)
+
+    def _incremental_history(self, previous: Snapshot, head: Head, refs: tuple[tuple[str, str], ...],
+                             limit: int) -> tuple[tuple[Commit, ...], bool] | None:
+        if previous.limit != limit or not previous.history:
+            return None
+        old_refs, new_refs = dict(previous.refs), dict(refs)
+        if any(ref not in new_refs for ref in old_refs):
+            return None
+        if any(new_refs[ref] != oid and not self._is_ancestor(oid, new_refs[ref])
+               for ref, oid in old_refs.items()):
+            return None
+        old_tips = tuple(dict.fromkeys((
+            *(oid for _ref, oid in previous.refs),
+            *((previous.work.head.oid,) if previous.work.head.oid else ()),
+        )))
+        new_tips = tuple(dict.fromkeys((
+            *(oid for _ref, oid in refs),
+            *((head.oid,) if head.oid else ()),
+        )))
+        if not new_tips:
+            return None
+        previous_head = previous.work.head.oid
+        if previous_head and previous_head not in new_tips and not any(
+            self._is_ancestor(previous_head, tip) for tip in new_tips
+        ):
+            return None
+        fresh = self._read_commits(
+            f"--max-count={limit + 1}", "--decorate=short",
+            "--decorate-refs=HEAD", "--decorate-refs=refs/heads/*", "--decorate-refs=refs/tags/*",
+            "--stdin", input_data=_range_input(new_tips, old_tips),
+        )
+        decorations = _decorations(refs, head)
+        retained = tuple(
+            replace(commit, refs=decorations.get(commit.oid, ""))
+            if commit.refs != decorations.get(commit.oid, "") else commit
+            for commit in previous.history
+        )
+        pool = (*fresh, *retained)
+        return pool[:limit], len(pool) > limit or previous.more_history
+
+    def _is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        if ancestor == descendant:
+            return True
+        return self._git(
+            "merge-base", "--is-ancestor", ancestor, descendant, allowed=(0, 1),
+            purpose="无法比较提交历史。",
+        ).code == 0
 
     def _history(self, head: str | None, limit: int) -> tuple[Commit, ...]:
         return self._read_commits(
@@ -481,11 +564,34 @@ class Repository:
             in zip(*(iter(entries),) * 8, strict=True)
         )
 
-    def commit_activity(self, tips: tuple[str, ...], start: str, end: str) -> tuple[CommitActivity, ...]:
+    def commit_activity(self, tips: tuple[str, ...], start: str, end: str, *,
+                        cached: tuple[CommitActivity, ...] = (), cached_tips: tuple[str, ...] = (),
+                        cached_start: str = "", cached_end: str = "") -> tuple[CommitActivity, ...]:
         if not tips:
             return ()
+        if (cached and cached_tips and cached_start == start and cached_end == end
+                and self._tips_extend(cached_tips, tips)):
+            old_tips = tuple(dict.fromkeys(oid for oid in cached_tips if oid))
+            input_data = _range_input(tuple(dict.fromkeys(tips)), old_tips)
+            fresh = tuple(item for item in self._read_commits("--stdin", input_data=input_data)
+                          if start <= item.date <= end)
+            return (*self._activity(fresh), *cached)
         reachable = self._read_commits("--stdin", input_data=_revision_input(tips))
-        commits = [item for item in reachable if start <= item.date <= end]
+        commits = tuple(item for item in reachable if start <= item.date <= end)
+        return self._activity(commits)
+
+    def _tips_extend(self, old_tips: tuple[str, ...], new_tips: tuple[str, ...]) -> bool:
+        old = tuple(dict.fromkeys(oid for oid in old_tips if oid))
+        new = tuple(dict.fromkeys(oid for oid in new_tips if oid))
+        if not new:
+            return not old
+        new_set, old_set = set(new), set(old)
+        fresh = tuple(oid for oid in new if oid not in old_set)
+        remaining = tuple(oid for oid in new if oid in old_set)
+        targets = (*fresh, *remaining)
+        return all(oid in new_set or any(self._is_ancestor(oid, tip) for tip in targets) for oid in old)
+
+    def _activity(self, commits: tuple[Commit, ...]) -> tuple[CommitActivity, ...]:
         ordinary = tuple(item.oid for item in commits if len(item.parents) < 2)
         paths = {}
         if ordinary:

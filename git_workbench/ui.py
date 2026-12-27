@@ -1384,7 +1384,7 @@ class Workbench(QMainWindow):
         if self.repo is None and self._unverified_folder is not None:
             self.open_repo(self._unverified_folder)
             return
-        self._statistics_key = self._statistics_cache = None
+        self._statistics_key = None
         self._refresh_statistics()
         self._refresh_remotes()
         self.refresh(force=True)
@@ -1984,7 +1984,16 @@ class Workbench(QMainWindow):
         self.statistics.clear("正在读取提交和变更文件…")
 
         def read():
-            entries = cache[1] if cache and cache[0] == source else repo.commit_activity(tips, start, end)
+            if cache and cache[0] == source:
+                entries = cache[1]
+            elif cache and cache[0][0] is repo and cache[0][2:] == (start, end):
+                old_source, old_entries = cache
+                entries = repo.commit_activity(
+                    tips, start, end, cached=old_entries, cached_tips=old_source[1],
+                    cached_start=old_source[2], cached_end=old_source[3],
+                )
+            else:
+                entries = repo.commit_activity(tips, start, end)
             return entries, activity_report(entries, profile, start, end)
 
         def done(value, error):
