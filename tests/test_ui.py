@@ -472,6 +472,55 @@ class UserFlowTests(unittest.TestCase):
             self.app.processEvents()
             self.assertEqual(self.window._task_snapshots[0].latest, new.root.name)
 
+    def test_task_conflict_stays_visible_while_refresh_recomputes(self):
+        self.window.timer.stop()
+        self.window.task_timer.stop()
+        self.window.repo = self.repo
+        self.window.collaborators = Collaborators()
+        initial = (
+            TaskSnapshot(self.repo.root, True, branch="main", head="a" * 40, changed=1, clean=False,
+                         conflict=True, conflict_paths=("control/pid.c",), conflict_with=("control",)),
+            TaskSnapshot(Path("control-wt"), False, agent_id="deepseek", module="control",
+                         branch="task/deepseek/control", head="b" * 40, changed=1, clean=False,
+                         conflict=True, conflict_paths=("control/pid.c",), conflict_with=("主工作区",)),
+        )
+        self.window._task_snapshots = initial
+        self.window._apply_current_task_state()
+        started, release = Event(), Event()
+
+        def states(*_args, **_kwargs):
+            return tuple(TaskState(replace(row, conflict=False, conflict_paths=(), conflict_with=()))
+                         for row in initial)
+
+        def details(_repo, state_rows, *_args, **_kwargs):
+            started.set()
+            if not release.wait(8):
+                raise AssertionError("The test did not release conflict recomputation")
+            return tuple(row.snapshot for row in state_rows)
+
+        def conflicts(rows, *_args, **_kwargs):
+            return tuple(replace(row, conflict=True, conflict_paths=("control/pid.c",),
+                                 conflict_with=("主工作区",)) for row in rows)
+
+        with (
+            patch("git_workbench.ui.task_states", side_effect=states),
+            patch("git_workbench.ui.task_commit_details", side_effect=details),
+            patch("git_workbench.ui.task_conflicts", side_effect=conflicts),
+        ):
+            try:
+                self.window._refresh_tasks(force=True)
+                self.wait_for(started.is_set, "start task conflict recomputation")
+                self.app.processEvents()
+                self.assertTrue(self.window._task_snapshots[0].conflict)
+                self.assertEqual(self.window._task_snapshots[0].conflict_paths, ("control/pid.c",))
+                self.assertIn("路径冲突", self.window.task_panel.tree.topLevelItem(0).text(1))
+            finally:
+                release.set()
+            self.wait_for(lambda: self.window._task_request is None, "finish task refresh")
+            self.app.processEvents()
+            self.assertTrue(self.window._task_snapshots[0].conflict)
+            self.assertIn("路径冲突", self.window.task_panel.tree.topLevelItem(0).text(1))
+
     def test_open_commit_external_refresh_and_restore_through_window(self):
         path = "firmware/driver.c"
         change = FileChange(path, working="M")

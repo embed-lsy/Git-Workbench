@@ -1252,8 +1252,19 @@ class Workbench(QMainWindow):
         def active():
             return request is self._task_request and epoch == self._epoch
 
-        def publish(rows):
-            self._task_snapshots = tuple(replace(row, pending=pending.get(row.key, ())) for row in rows)
+        def publish(rows, *, final_conflicts: bool = False):
+            old = {row.key: row for row in self._task_snapshots}
+            merged = []
+            for row in rows:
+                if not final_conflicts:
+                    previous_row = old.get(row.key)
+                    if (previous_row is not None and previous_row.head == row.head
+                            and previous_row.changed == row.changed):
+                        row = replace(row, conflict=row.conflict or previous_row.conflict,
+                                      conflict_paths=previous_row.conflict_paths,
+                                      conflict_with=previous_row.conflict_with)
+                merged.append(replace(row, pending=pending.get(row.key, ())))
+            self._task_snapshots = tuple(merged)
             self._apply_current_task_state()
 
         def finish():
@@ -1304,7 +1315,7 @@ class Workbench(QMainWindow):
             def conflicts_done(rows, error):
                 if active():
                     if error is None:
-                        publish(rows)
+                        publish(rows, final_conflicts=True)
                     finish()
 
             def details_done(rows, error):
