@@ -1,0 +1,76 @@
+{
+  "name": "git-workbench",
+  "displayName": "Git 工作台",
+  "description": "在 Trae / VS Code 中查看 Git 工作台的多工作树任务状态与跨任务路径冲突。",
+  "version": "0.2.0",
+  "publisher": "local",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "SCM Providers"
+  ],
+  "activationEvents": [
+    "onView:gitWorkBench.sidebar",
+    "onCommand:gitWorkBench.refresh"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "gitWorkBench",
+          "title": "Git 工作台",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "gitWorkBench": [
+        {
+          "type": "webview",
+          "id": "gitWorkBench.sidebar",
+          "name": "工作台"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "gitWorkBench.refresh",
+        "title": "Git 工作台：刷新",
+        "icon": "$(refresh)"
+      }
+    ],
+    "configuration": {
+      "title": "Git 工作台",
+      "properties": {
+        "gitWorkBench.backendCommand": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "启动 Python 侧车服务的命令。留空时自动查找 PATH 中的 `git-workbench`，否则使用 `python -m git_workbench.serve`。也可填写完整路径，例如 `git-workbench serve`。"
+        },
+        "gitWorkBench.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "description": "自动回退到 python -m git_workbench.serve 时使用的 Python 可执行文件。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build:webview": "vite build",
+    "build:extension": "tsc -p tsconfig.json",
+    "build": "npm run build:webview && npm run build:extension",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.webview.json --noEmit",
+    "package:vsix": "npm run build && vsce package --no-dependencies --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
+    "typescript": "^5.7.0",
+    "vite": "^6.0.0"
+  }
+}

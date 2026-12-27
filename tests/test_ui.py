@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from git_workbench.collaboration import Agent, Collaborators, activity_report, email_set
+from git_workbench.external_editor import EditorChoice
 from git_workbench.gitrepo import _run
 from git_workbench.gitrepo import (
     Branch, Commit, CommitActivity, CommitFile, FileChange, GitFailure, GitResult, Head, NotRepository, PullContext, PullRequest,
@@ -26,7 +27,7 @@ from git_workbench.gitrepo import (
 from git_workbench.recent_projects import RecentProjects
 from git_workbench.remote_dialogs import RemoteDialog
 from git_workbench.statistics_page import CommitHeatmap
-from git_workbench.ui import Workbench
+from git_workbench.ui import Workbench, _INACTIVE_REFRESH_DELAY
 from git_workbench.widgets import DiffView
 from git_workbench.worktrees import TaskSnapshot, TaskState
 
@@ -958,7 +959,7 @@ class UserFlowTests(unittest.TestCase):
         self.window.refresh()
         self.app.processEvents()
         self.repo.snapshot.assert_not_called()
-        self.window._last_scan = time.monotonic() - 10
+        self.window._last_scan = time.monotonic() - _INACTIVE_REFRESH_DELAY - 1
         self.window.refresh()
         self.wait_for(lambda: self.repo.snapshot.called, "background refresh after throttle window")
         self.wait_for(lambda: not self.window._polling, "background scan finished")
@@ -1578,3 +1579,70 @@ class UserFlowTests(unittest.TestCase):
         dialog.address.setText("https://github.com/example/release.git")
         self.assertEqual(dialog.confirm_button.text(), "添加远程")
         self.assertTrue(dialog.confirm_button.isEnabled())
+
+    def test_conflict_external_editor_button_and_open_choices(self):
+        conflict = FileChange("driver.c", "U", "U", conflicted=True)
+        history = (commit("a", "base"),)
+        head = Head("main", history[0].oid)
+        self.preview = ""
+        self.snapshot = Snapshot(
+            WorkState(head, (conflict,), "合并", "b" * 40), (Branch("main", head.oid),), (), history, 200, False,
+        )
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-external-")
+        self.addCleanup(temporary.cleanup)
+        self.repo.root = Path(temporary.name)
+        (self.repo.root / "driver.c").write_text("conflict markers\n", encoding="utf-8")
+        with patch.object(Repository, "open", return_value=self.repo):
+            self.window.open_repo(self.repo.root)
+            self.wait_for(lambda: self.window.files.topLevelItemCount() == 1, "open conflict repository")
+        self.assertTrue(self.window.external_button.isVisible())
+        self.assertTrue(self.window.external_button.isEnabled())
+
+        editors = (EditorChoice("vscode", "VS Code", "C:/Editor/Code.exe"),)
+        seen = []
+
+        class FakeAction:
+            def __init__(self, label):
+                self._label = label
+                self.triggered = Mock()
+
+            def text(self):
+                return self._label
+
+            def setToolTip(self, _text):
+                pass
+
+        class FakeMenu:
+            def __init__(self, _parent=None):
+                self._actions = []
+
+            def addAction(self, label):
+                action = FakeAction(label)
+                self._actions.append(action)
+                return action
+
+            def addSeparator(self):
+                return None
+
+            def exec(self, *_args):
+                seen.extend(action.text() for action in self._actions)
+                return None
+
+        with patch("git_workbench.ui.detect_editors", return_value=editors), \
+                patch("git_workbench.ui.QMenu", FakeMenu):
+            self.window._show_external_editor_menu()
+        self.assertIn("VS Code 打开", seen)
+        self.assertIn("系统默认程序", seen)
+        self.assertTrue(any("自定义命令" in label for label in seen))
+
+        launched = []
+
+        def record_launch(*args, **kwargs):
+            launched.append((args, kwargs))
+
+        with patch("git_workbench.ui.launch_external_editor", side_effect=record_launch):
+            self.window._launch_external_editor("vscode", conflict, editors)
+        self.assertEqual(launched[0][0][0], "vscode")
+        self.assertEqual(launched[0][0][1], self.repo.root / "driver.c")
+        self.assertEqual(launched[0][1]["editors"], editors)
+        self.assertIn("VS Code", self.window.notice.text())

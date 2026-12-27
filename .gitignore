@@ -9,3 +9,6 @@ htmlcov/
 *.log
 /build/
 /dist/
+/vscode-extension/node_modules/
+/vscode-extension/dist/
+/vscode-extension/*.vsix

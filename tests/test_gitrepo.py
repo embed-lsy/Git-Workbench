@@ -319,6 +319,18 @@ class RepositoryTests(RepositoryFixture, unittest.TestCase):
         self.assertFalse(advanced.more_history)
         self.assertEqual(advanced.history, self.repo.snapshot(None, 20).history)
 
+    def test_snapshot_reuses_refs_until_refs_change(self):
+        self.write("driver.c", "base")
+        self.commit("base")
+        initial = self.repo.snapshot(None, 20)
+        with patch.object(self.repo, "_git", wraps=self.repo._git) as git:
+            unchanged = self.repo.snapshot(initial, 20)
+        self.assertIs(unchanged.history, initial.history)
+        self.assertNotIn("for-each-ref", [call.args[0] for call in git.call_args_list])
+        self.git("branch", "topic")
+        refreshed = self.repo.snapshot(unchanged, 20)
+        self.assertEqual([branch.name for branch in refreshed.branches], ["main", "topic"])
+
     def test_snapshot_incremental_branch_switch_and_new_branch_decorations(self):
         self.write("driver.c", "base")
         base = self.commit("base")

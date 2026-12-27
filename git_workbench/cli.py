@@ -45,6 +45,9 @@ def _parser() -> argparse.ArgumentParser:
     report.add_argument("--days", type=int, default=30, help="统计最近多少天，默认 30")
     report.add_argument("--branch", default="", help="只统计指定本地分支，默认全部本地分支")
     report.add_argument("--output", default=".", help="报告输出目录，默认当前目录")
+
+    serve = commands.add_parser("serve", help="启动编辑器扩展使用的 JSON 行侧车服务")
+    serve.add_argument("--repo", default="", help="启动时加载的仓库路径")
     return parser
 
 
@@ -140,6 +143,10 @@ def _report(args, profile: Collaborators) -> int:
 
 def main(argv: list[str] | None = None, profile_loader=None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "serve":
+        from .serve import main as serve_main
+
+        return serve_main(["--repo", args.repo] if args.repo else [])
     try:
         profile = (profile_loader or load_profile)()
         if args.command == "collaborators":

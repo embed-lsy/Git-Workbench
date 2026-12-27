@@ -22,6 +22,9 @@
 - 统计页显示未标记数量和比例，支持只看未标记提交、右键一键归类，以及本机归类表的导出和导入。
 - 顶部新增“暂停刷新”，窗口不在前台时自动刷新和任务面板刷新自动降频。
 - `git workbench collaborators` 新增 `--current` 读取当前 worktree 所属 Agent，`git workbench commit` 新增 `--model`。
+- 新增 Trae / VS Code 扩展（TypeScript + Vite Webview）：多 worktree 任务面板、Agent/模块与未提交/待提交统计、跨任务路径重叠提醒和打开工作树；单仓库 Git 操作继续由 IDE 内置 Git 负责。
+- 新增 `git workbench serve` 侧车服务，以 `hello` / `open` / `tasks` 接口提供多 worktree 任务与路径冲突数据。
+- 桌面端合并冲突时新增 **用外部编辑器打开…**，可选择 VS Code、Trae CN、系统默认程序或自定义命令打开所选冲突文件。
 
 ### Changed
 
@@ -33,6 +36,7 @@
 - 独立 worktree 自动使用所属 Agent，主工作区按文件登记自动归属；worktree 的 Git 身份不再写入 Agent，Agent 身份改由 `collaborators --current` 查询。
 - 多行 `Assisted-by` 的共同提交按每个参与 Agent 各计 1 次，并在统计明细标注“共同提交”。
 - 刷新改为增量读取：分支和标签前进时只读取新增提交及其统计文件列表，提交图装饰在本地重算；遇到回退、删除分支或历史改写时自动回退全量读取。
+- 自动刷新降频：当前工作区每 3 秒、其他 worktree 每 10 秒检查一次；分支、标签和上游配置未变化时复用上次引用读取结果，减少轮询启动 Git 进程的开销。
 
 ### Fixed
 

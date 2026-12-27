@@ -17,6 +17,8 @@ git_workbench/
   local_state.py       仓库本地 Git 元数据的原子读写和锁
   cli.py               控制台命令入口
   cli_entry.py         控制台发行程序启动脚本
+  serve.py             编辑器扩展使用的 JSON 行侧车服务
+  external_editor.py   外部编辑器检测和启动
   task_panel.py        侧边栏任务与工作区面板
   statistics_page.py   柱状图、热力图、模块与提交明细
   files_page.py        资源管理器目录树
@@ -31,6 +33,7 @@ git_workbench/
   icons.py             应用、工具栏和文件图标
 tests/                 自动化测试
 docs/                  使用、开发、架构、验收和发布文档
+vscode-extension/      Trae / VS Code 扩展（TypeScript + Vite Webview）
 ```
 
 ## 启动流程
@@ -43,9 +46,9 @@ docs/                  使用、开发、架构、验收和发布文档
 
 `ui.py` 中的 `Workbench` 负责组织资源管理器、源代码管理、分支与历史、统计、远程和设置页面。源代码管理侧边栏包含可折叠的“任务与工作区”区域，列出主工作区和全部独立 worktree。
 
-界面通过多个 `QThreadPool` 执行打开仓库、状态读取、任务状态、远程操作、统计读取和音效播放等任务，避免阻塞界面线程。当前工作区每 1.5 秒刷新一次，其他 worktree 约每 5 秒刷新一次，切换工作区和手动刷新会立即更新。顶部 **暂停刷新** 暂停自动刷新，窗口失去激活时工作区和任务刷新按时间门限降频（约 6 秒和 15 秒），重新激活后立即补刷；手动刷新不受暂停影响。
+界面通过多个 `QThreadPool` 执行打开仓库、状态读取、任务状态、远程操作、统计读取和音效播放等任务，避免阻塞界面线程。当前工作区每 3 秒刷新一次，其他 worktree 约每 10 秒刷新一次，切换工作区和手动刷新会立即更新。顶部 **暂停刷新** 暂停自动刷新，窗口失去激活时工作区和任务刷新按时间门限降频（约 15 秒和 30 秒），重新激活后立即补刷；手动刷新不受暂停影响。
 
-分支和标签只向前推进时采用增量刷新：提交历史只读取新增提交，重新计算保留提交的引用装饰后合并进已有快照；统计只读取新增提交及其变更文件并复用已有缓存。遇到分支回退、删除、标签改写或提交历史变化时自动回退为全量读取，保证结果与全量刷新一致。
+分支和标签只向前推进时采用增量刷新：提交历史只读取新增提交，重新计算保留提交的引用装饰后合并进已有快照；统计只读取新增提交及其变更文件并复用已有缓存。遇到分支回退、删除、标签改写或提交历史变化时自动回退为全量读取，保证结果与全量刷新一致。工作区轮询在引用目录和仓库配置未变化时复用上一次 `for-each-ref` 结果，通常每轮只执行一次状态读取。
 
 Git 写操作会携带预期的 HEAD 或工作区状态。执行前若检测到仓库已经变化，操作会被拒绝，避免覆盖并发修改。
 
@@ -100,7 +103,13 @@ Qt 在 Windows 上使用当前用户配置存储这些数据。仓库级 worktre
 
 ## 控制台入口
 
-发行包同时包含窗口程序 `GitWorkbench.exe` 和控制台程序 `git-workbench.exe`。控制台程序与窗口程序共用协作者配置和归属规则，提供 `collaborators`（含 `--current`）、`claim`、`commit`（含 `--model`）和 `report` 子命令。`git workbench` 由 Git 自动调用 PATH 中同名的 `git-workbench` 程序。
+发行包同时包含窗口程序 `GitWorkbench.exe` 和控制台程序 `git-workbench.exe`。控制台程序与窗口程序共用协作者配置和归属规则，提供 `collaborators`（含 `--current`）、`claim`、`commit`（含 `--model`）、`report` 和 `serve` 子命令。`git workbench` 由 Git 自动调用 PATH 中同名的 `git-workbench` 程序。
+
+## 编辑器扩展
+
+`vscode-extension/` 是 Trae / VS Code 扩展，界面由 Vite 打包的 Webview（TypeScript 原生 DOM/CSS）承载，扩展宿主负责启动侧车、定时和事件刷新、打开任务文件及工作树窗口。Webview 只通过 `postMessage` 与扩展宿主通信，不直接访问文件系统或 Git。
+
+侧车 `git_workbench.serve` 由扩展宿主以子进程启动，通过 stdin/stdout 读写 JSON 行协议（当前协议版本 2，方法 `hello`、`open`、`tasks`），复用 `worktrees` 的多任务状态、跨任务路径重叠检测和 `claims` 的待提交登记统计。`python -m git_workbench.serve`、`python -m git_workbench.cli serve` 和发行版 `git-workbench serve` 提供同一入口。单仓库变更列表、暂存、提交、合并冲突处理、分支和远程操作由 IDE 内置 Git 负责，扩展不重复实现；Webview 只展示多 worktree 任务面板、路径重叠提醒并调用 IDE 原生打开文件/文件夹能力。桌面端合并操作栏的 **用外部编辑器打开…** 复用 `external_editor.py` 检测本机 VS Code / Trae 并支持自定义命令。
 
 ## 界面与动效
 

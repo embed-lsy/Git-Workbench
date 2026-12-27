@@ -12,7 +12,7 @@ from PySide6.QtCore import QDir, QEvent, QSettings, QSignalBlocker, QSize, QThre
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-    QHBoxLayout, QHeaderView, QLineEdit, QListWidget, QListWidgetItem,
+    QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
     QSizePolicy, QSlider, QSplitter, QStackedLayout, QStackedWidget,
     QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -24,8 +24,12 @@ from .claims import ClaimStore
 from .collaboration import Agent, Collaborators, activity_report, email_set, unique_id
 from .committing import clear_committed_claims, commit_context
 from .commit_dialog import CommitDialog
+from .external_editor import ExternalEditorError, detect_editors, launch as launch_external_editor
 from .files_page import FilesPage
-from .gitrepo import FileChange, GitFailure, GitTimeout, NotRepository, PushContext, Remote, Repository, Snapshot
+from .gitrepo import (
+    ACTION_NAMES as _ACTION_NAMES, FileChange, GitFailure, GitTimeout, NotRepository, PushContext,
+    Remote, Repository, Snapshot, change_text,
+)
 from .icons import application_icon, file_icon, toolbar_icon
 from .local_state import load_state, path_key
 from .motion import PageReveal
@@ -46,14 +50,15 @@ from .worktrees import (
 
 _HISTORY_PAGE = 200
 _READ_RETRY_DELAY = 15
-_REFRESH_INTERVAL = 1.5
-_INACTIVE_REFRESH_DELAY = 6.0
-_INACTIVE_TASK_DELAY = 15.0
-_ACTION_NAMES = {"A": "新增", "D": "删除", "M": "修改", "T": "类型变更", "R": "重命名", "C": "复制"}
+_REFRESH_INTERVAL = 3.0
+_INACTIVE_REFRESH_DELAY = 15.0
+_TASK_REFRESH_INTERVAL = 10.0
+_INACTIVE_TASK_DELAY = 30.0
 _WORKSPACE, _HISTORY, _FILES, _REMOTES, _SETTINGS, _STATISTICS = range(6)
 _OPEN_LAST_SETTING = "app/openLastProject"
 _SOUND_ENABLED_SETTING = "app/actionSoundEnabled"
 _SOUND_VOLUME_SETTING = "app/actionSoundVolume"
+_EXTERNAL_EDITOR_COMMAND_SETTING = "app/externalEditorCommand"
 
 
 def table(headers):
@@ -64,18 +69,6 @@ def table(headers):
     widget.setAlternatingRowColors(True)
     widget.setMouseTracking(True)
     return widget
-
-
-def change_text(change: FileChange) -> str:
-    if change.conflicted:
-        return "冲突"
-    if change.working == "?":
-        return "未跟踪" if change.staged == "." else "暂存删除 / 未跟踪"
-    if change.staged != "." and change.working != ".":
-        return "部分暂存"
-    code = change.staged if change.staged != "." else change.working
-    state = "已暂存" if change.staged != "." else "未暂存"
-    return f"{_ACTION_NAMES.get(code, code)} · {state}"
 
 
 class Workbench(QMainWindow):
@@ -148,7 +141,7 @@ class Workbench(QMainWindow):
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
         self.task_timer = QTimer(self)
-        self.task_timer.setInterval(5000)
+        self.task_timer.setInterval(round(_TASK_REFRESH_INTERVAL * 1000))
         self.task_timer.timeout.connect(self._refresh_tasks)
         self.task_timer.start()
 
@@ -269,10 +262,12 @@ class Workbench(QMainWindow):
         self.operation_label = label()
         self.operation_label.setWordWrap(True)
         operation.addWidget(self.operation_label, 1)
+        self.external_button = button("用外部编辑器打开…", self._show_external_editor_menu, icon_name="files")
+        self.external_button.setToolTip("用 VS Code、Trae 或自定义命令打开所选冲突文件，在编辑器中解决冲突")
         self.resolve_button = button("标记已解决", self._resolve, icon_name="check")
         self.finish_button = button("完成合并", self._finish_merge, icon_name="merge")
         self.abort_button = button("取消合并…", self._abort_merge, icon_name="close")
-        for control in (self.resolve_button, self.finish_button, self.abort_button):
+        for control in (self.external_button, self.resolve_button, self.finish_button, self.abort_button):
             operation.addWidget(control)
         body.addWidget(self.operation_box)
         self.task_notice = label()
@@ -2276,14 +2271,16 @@ class Workbench(QMainWindow):
 
         self.operation_box.setVisible(bool(work and work.operation))
         merging = bool(work and work.merge_heads)
-        for control in (self.resolve_button, self.finish_button, self.abort_button):
+        for control in (self.external_button, self.resolve_button, self.finish_button, self.abort_button):
             control.setVisible(merging)
         if merging:
             conflicts = sum(change.conflicted for change in work.changes)
             self.operation_label.setText(f"正在合并 · {conflicts} 个冲突文件" if conflicts else "冲突已处理，可以完成合并。")
-            self.resolve_button.setEnabled(
-                bool(ready and self._active_view() == _WORKSPACE and self._file() and self._file().conflicted)
+            selected_conflict = bool(
+                ready and self._active_view() == _WORKSPACE and self._file() and self._file().conflicted
             )
+            self.external_button.setEnabled(selected_conflict)
+            self.resolve_button.setEnabled(selected_conflict)
             self.finish_button.setEnabled(ready and conflicts == 0)
             self.abort_button.setEnabled(ready)
         elif work and work.operation:
@@ -2522,6 +2519,73 @@ class Workbench(QMainWindow):
         body = f"删除本地分支 {branch.name}？\nGit 会先检查它是否已合并到 {head.branch}。"
         if self._confirm("删除本地分支", body, "删除分支"):
             self._write(lambda: repo.delete_branch(branch, head), f"已删除本地分支 {branch.name}")
+
+    def _external_editor_template(self) -> str:
+        if self.settings is None:
+            return ""
+        return self.settings.value(_EXTERNAL_EDITOR_COMMAND_SETTING, "", type=str).strip()
+
+    def _save_external_editor_template(self, template: str) -> None:
+        if self.settings is None:
+            return
+        self.settings.setValue(_EXTERNAL_EDITOR_COMMAND_SETTING, template)
+        self.settings.sync()
+
+    def _show_external_editor_menu(self):
+        if self.repo is None or self.data is None:
+            return
+        change = self._file()
+        if change is None or not change.conflicted:
+            return
+        editors = detect_editors()
+        menu = QMenu(self)
+        for editor in editors:
+            action = menu.addAction(f"{editor.label} 打开")
+            action.triggered.connect(
+                lambda checked=False, eid=editor.id, choices=editors: self._launch_external_editor(eid, change, choices)
+            )
+        if editors:
+            menu.addSeparator()
+        system_action = menu.addAction("系统默认程序")
+        system_action.triggered.connect(lambda: self._launch_external_editor("system", change))
+        template = self._external_editor_template()
+        if template:
+            custom_action = menu.addAction("自定义命令")
+            custom_action.setToolTip(template)
+            custom_action.triggered.connect(
+                lambda: self._launch_external_editor("custom", change, template=template)
+            )
+        configure_action = menu.addAction("修改自定义命令…" if template else "自定义命令…")
+        configure_action.triggered.connect(lambda: self._configure_external_editor(change))
+        menu.exec(self.external_button.mapToGlobal(self.external_button.rect().bottomLeft()))
+
+    def _configure_external_editor(self, change: FileChange):
+        template, accepted = QInputDialog.getText(
+            self, "自定义外部编辑器",
+            "命令（{file} 为文件路径，{root} 为仓库根目录；未写占位符时自动追加文件路径）：",
+            text=self._external_editor_template(),
+        )
+        if not accepted or not template.strip():
+            return
+        template = template.strip()
+        self._save_external_editor_template(template)
+        self._launch_external_editor("custom", change, template=template)
+
+    def _launch_external_editor(self, editor_id: str, change: FileChange, editors=None, *, template: str = ""):
+        if self.repo is None or change is None:
+            return
+        label = next((editor.label for editor in (editors or ()) if editor.id == editor_id), "")
+        if not label:
+            label = "系统默认程序" if editor_id == "system" else "自定义命令"
+        try:
+            launch_external_editor(
+                editor_id, self.repo.root / change.path, self.repo.root,
+                custom_template=template or self._external_editor_template(), editors=editors,
+            )
+        except ExternalEditorError as error:
+            QMessageBox.warning(self, "无法打开外部编辑器", str(error))
+        else:
+            self._set_notice(f"已用 {label} 打开 {change.path}", success=True)
 
     def _resolve(self):
         repo, state, path = self.repo, self.data.work, self._file().path

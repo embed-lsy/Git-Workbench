@@ -32,20 +32,22 @@ python -m git_workbench "path/to/repository"
 python -m unittest discover -s tests -v
 ```
 
-当前测试基线为 79 项。Git 操作用例在系统临时目录创建独立仓库，界面用例使用测试数据和临时配置。真实仓库验证应使用专门的测试仓库，不要指向正在工作的项目。
+当前测试基线为 97 项。Git 操作用例在系统临时目录创建独立仓库，界面用例使用测试数据和临时配置。真实仓库验证应使用专门的测试仓库，不要指向正在工作的项目。
 
 测试文件按职责划分如下。
 
 | 文件 | 覆盖范围 |
 | --- | --- |
-| `tests/test_gitrepo.py` | Git 启动环境、仓库读取、提交、分支、合并、恢复、增量历史和增量统计 |
+| `tests/test_gitrepo.py` | Git 启动环境、仓库读取、提交、分支、合并、恢复、增量历史、引用缓存和增量统计 |
 | `tests/test_project_sync.py` | 新建和初始化仓库、拉取与远程同步 |
 | `tests/test_push.py` | 推送选择、输出脱敏和错误处理 |
 | `tests/test_activity.py` | 协作者归类、`Assisted-by` 解析、共同提交和未标记统计、周范围与模块聚合 |
 | `tests/test_report.py` | 审计报告数据、Markdown 渲染、文件导出和归类表校验 |
-| `tests/test_ui.py` | 主窗口流程、设置、页面布局、未标记筛选、报告导出和刷新控制 |
+| `tests/test_ui.py` | 主窗口流程、设置、页面布局、未标记筛选、报告导出、刷新控制和外部编辑器入口 |
 | `tests/test_boot.py` | 开机动画状态和偏好判断 |
 | `tests/test_collaboration_upgrade.py` | 结构化身份、正式邮箱迁移、文件登记、worktree、命令行入口和自动归属提交 |
+| `tests/test_serve.py` | 编辑器扩展侧车协议、多 worktree 任务、跨任务路径重叠、待提交登记和命令行 `serve` 入口 |
+| `tests/test_external_editor.py` | 外部编辑器检测、自定义命令占位符和启动失败处理 |
 
 ## 分支协作
 
@@ -94,3 +96,16 @@ python -m unittest discover -s tests -v
 ```
 
 脚本会检查目标目录是否包含完整的 Git for Windows 结构，并将运行库放入发行目录。不要把构建产物或本机路径提交到仓库。
+
+## 构建编辑器扩展
+
+`vscode-extension/` 使用 Node.js 和 npm 构建，依赖和产物目录已加入忽略规则。安装依赖后执行类型检查、构建和 VSIX 打包。
+
+```powershell
+cd vscode-extension
+npm install
+npm run typecheck
+npm run package:vsix
+```
+
+VSIX 输出在 `vscode-extension/` 目录下。扩展运行时需要发行目录中的 `git-workbench.exe` 在 PATH 中，或在设置 `gitWorkBench.backendCommand` 中指定 `git-workbench serve` 命令。完整说明见 [编辑器扩展](extension.md)。

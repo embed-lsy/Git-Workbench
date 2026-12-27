@@ -308,6 +308,21 @@ class FileChange:
         return (self.original, self.path) if self.original else (self.path,)
 
 
+ACTION_NAMES = {"A": "新增", "D": "删除", "M": "修改", "T": "类型变更", "R": "重命名", "C": "复制"}
+
+
+def change_text(change: FileChange) -> str:
+    if change.conflicted:
+        return "冲突"
+    if change.working == "?":
+        return "未跟踪" if change.staged == "." else "暂存删除 / 未跟踪"
+    if change.staged != "." and change.working != ".":
+        return "部分暂存"
+    code = change.staged if change.staged != "." else change.working
+    state = "已暂存" if change.staged != "." else "未暂存"
+    return f"{ACTION_NAMES.get(code, code)} · {state}"
+
+
 @dataclass(frozen=True)
 class WorkState:
     head: Head
@@ -404,6 +419,7 @@ class Repository:
     def __init__(self, root: Path, git_dir: Path):
         self.root = root
         self.git_dir = git_dir
+        self._refs_cache: tuple[tuple[tuple[str, int, int], ...], str] | None = None
 
     @classmethod
     def open(cls, folder: str | Path) -> Repository:
@@ -476,12 +492,54 @@ class Repository:
             return WorkState(head, changes)
         return WorkState(head, changes, "合并", merge_heads)
 
+    def _ref_store(self) -> Path:
+        try:
+            relative = (self.git_dir / "commondir").read_text(encoding="utf-8").strip()
+        except OSError:
+            return self.git_dir
+        return (self.git_dir / relative).resolve() if relative else self.git_dir
+
+    def _refs_stamp(self) -> tuple[tuple[str, int, int], ...] | None:
+        store = self._ref_store()
+        stamp = []
+        try:
+            for name in ("packed-refs", "config"):
+                try:
+                    info = (store / name).stat()
+                except OSError:
+                    continue
+                stamp.append((name, info.st_mtime_ns, info.st_size))
+            for directory in ("refs", "reftable"):
+                base = store / directory
+                if not base.is_dir():
+                    continue
+                for folder, subfolders, files in os.walk(base):
+                    subfolders.sort()
+                    for name in sorted(files):
+                        path = Path(folder) / name
+                        try:
+                            info = path.stat()
+                        except OSError:
+                            continue
+                        stamp.append((str(path.relative_to(store)), info.st_mtime_ns, info.st_size))
+        except OSError:
+            return None
+        return tuple(stamp)
+
     def snapshot(self, previous: Snapshot | None, limit: int) -> Snapshot:
         work = self.state()
-        data = self._git(
-            "for-each-ref", f"--format={_REF_FORMAT}", "refs/heads", "refs/tags",
-            purpose="无法读取分支和标签。",
-        ).stdout
+        # 分支、标签和上游配置未变化时复用上次引用读取结果，避免每轮轮询都启动一次 Git。
+        stamp = self._refs_stamp()
+        cached = self._refs_cache
+        if stamp is not None and cached is not None and cached[0] == stamp:
+            data = cached[1]
+        else:
+            data = self._git(
+                "for-each-ref", f"--format={_REF_FORMAT}", "refs/heads", "refs/tags",
+                purpose="无法读取分支和标签。",
+            ).stdout
+            if stamp is not None:
+                self._refs_cache = (stamp, data)
         rows = [line.split("\0") for line in data.splitlines() if line]
         refs = tuple((ref, oid) for ref, oid, *_ in rows)
         current_ref = f"refs/heads/{work.head.branch}" if work.head.branch else None
