@@ -20,17 +20,25 @@ from .collaboration import (
 from .committing import attributed_message, clear_committed_claims, commit_context
 from .gitrepo import (
     ACTION_NAMES,
+    Branch,
     Commit,
     GitFailure,
     Head,
     Repository,
     change_text,
 )
-from .local_state import load_state
-from .worktrees import TaskSnapshot, TaskState, task_commit_details, task_conflicts, task_states
+from .local_state import load_state, path_key
+from .worktrees import (
+    TaskSnapshot,
+    TaskState,
+    list_raw_worktrees,
+    task_commit_details,
+    task_conflicts,
+    task_states,
+)
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _HISTORY_LIMIT_DEFAULT = 60
 _HISTORY_LIMIT_MAX = 200
 _MAX_DIFF_BYTES = 1_500_000
@@ -38,15 +46,34 @@ _OID_PATTERN = re.compile(r"[0-9a-fA-F]{4,64}\Z")
 _LANE_COLORS = ("#77a7ff", "#4dd4ba", "#efbf6d", "#b695f3", "#ee8b9e", "#6dcfed", "#b4ce84")
 
 
-def load_profile() -> Collaborators:
-    try:
-        from PySide6.QtCore import QSettings
-    except ImportError:
-        return Collaborators.decode("")
+def _profile_settings():
+    from PySide6.QtCore import QSettings
 
     custom = os.environ.get("GIT_WORKBENCH_SETTINGS", "")
-    settings = QSettings(custom, QSettings.Format.IniFormat) if custom else QSettings("GitWorkbench", "GitWorkbench")
-    return Collaborators.decode(settings.value("collaborators/profile", "", type=str))
+    return QSettings(custom, QSettings.Format.IniFormat) if custom else QSettings("GitWorkbench", "GitWorkbench")
+
+
+def load_profile(repo_root: Path | str | None = None) -> Collaborators:
+    try:
+        settings = _profile_settings()
+    except ImportError:
+        return Collaborators.decode("")
+    if repo_root is None:
+        return Collaborators.decode(settings.value("collaborators/profile", "", type=str))
+    from .recent_projects import RecentProjects
+
+    return RecentProjects(settings).collaborators_for(repo_root)
+
+
+def save_profile(repo_root: Path | str, profile: Collaborators) -> None:
+    try:
+        settings = _profile_settings()
+    except ImportError as error:
+        raise GitFailure("当前环境无法保存本机归类。") from error
+    from .recent_projects import RecentProjects
+
+    if not RecentProjects(settings).remember_collaborators(repo_root, profile):
+        raise GitFailure("无法保存本机归类，请检查本地设置是否可写。")
 
 
 def task_payload(snapshot: TaskSnapshot) -> dict:
@@ -165,6 +192,23 @@ def _history_limit(params: dict) -> int:
     return min(raw, _HISTORY_LIMIT_MAX)
 
 
+def _local_branches(repo: Repository, current: str | None) -> list[dict]:
+    data = repo._git(
+        "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads",
+        purpose="无法读取本地分支。",
+    ).stdout
+    branches = []
+    for line in data.splitlines():
+        if not line:
+            continue
+        ref, _, oid = line.partition("\0")
+        if not ref.startswith("refs/heads/"):
+            continue
+        name = ref.removeprefix("refs/heads/")
+        branches.append({"name": name, "oid": oid, "current": name == (current or "")})
+    return branches
+
+
 def history_payload(repo: Repository, profile: Collaborators, limit: int) -> dict:
     work = repo.state()
     head = work.head
@@ -193,6 +237,7 @@ def history_payload(repo: Repository, profile: Collaborators, limit: int) -> dic
             "roleName": profile.role_name(role),
             "color": profile.role_color(role),
             "unmarked": profile.is_unmarked(commit),
+            "overridden": profile.override_for(commit) is not None,
             "lane": row.lane,
             "laneColor": _LANE_COLORS[row.color % len(_LANE_COLORS)],
             "edges": [{
@@ -219,6 +264,12 @@ def history_payload(repo: Repository, profile: Collaborators, limit: int) -> dic
         "detached": head.branch is None and head.oid is not None,
         "head": head.oid or "",
         "commits": items,
+        "localBranches": _local_branches(repo, head.branch),
+        "roleOptions": [{
+            "role": role,
+            "name": profile.role_name(role),
+            "color": profile.role_color(role),
+        } for role in profile.role_order()],
         "graphWidth": width,
         "more": more,
         "legend": legend,
@@ -236,6 +287,38 @@ def _find_commit(repo: Repository, oid: object) -> Commit:
     if not commits:
         raise GitFailure("找不到指定的提交。")
     return commits[0]
+
+
+def _expected_head(params: dict, missing: str) -> Head:
+    expected_raw = params.get("expectedHead")
+    if not isinstance(expected_raw, dict):
+        raise GitFailure(missing)
+    branch = expected_raw.get("branch")
+    oid = expected_raw.get("oid")
+    if (branch is not None and not isinstance(branch, str)) or not isinstance(oid, str) or not oid:
+        raise GitFailure(missing)
+    return Head(branch, oid)
+
+
+def _local_branch(repo: Repository, value: object) -> Branch:
+    if not isinstance(value, str) or not value.strip() or value.strip().startswith("-"):
+        raise GitFailure("请选择有效的本地分支。")
+    name = value.strip()
+    result = repo._git(
+        "rev-parse", "--verify", f"refs/heads/{name}", allowed=(0, 128),
+        purpose="无法读取本地分支。",
+    )
+    if result.code != 0:
+        raise GitFailure(f"找不到本地分支 {name}。")
+    return Branch(name, result.stdout.strip())
+
+
+def _branch_checked_out_elsewhere(repo: Repository, name: str) -> bool:
+    current = path_key(repo.root)
+    return any(
+        item.branch == name and path_key(item.path) != current
+        for item in list_raw_worktrees(repo)
+    )
 
 
 def commit_files_payload(repo: Repository, oid: object) -> dict:
@@ -429,10 +512,132 @@ def commit_payload(repo: Repository, profile: Collaborators, params: dict) -> di
     }
 
 
+def _head_payload(head: Head) -> dict:
+    return {"branch": head.branch, "oid": head.oid or ""}
+
+
+def branch_create_payload(repo: Repository, params: dict) -> dict:
+    raw_name = params.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise GitFailure("请输入有效的分支名。")
+    name = raw_name.strip()
+    switch = params.get("switch")
+    if not isinstance(switch, bool):
+        raise ValueError("分支创建选项无效。")
+    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    raw_start = params.get("startOid")
+    start_oid = ""
+    if raw_start not in (None, ""):
+        if not isinstance(raw_start, str):
+            raise GitFailure("提交编号无效。")
+        start_oid = _find_commit(repo, raw_start).oid
+    repo.create_branch(name, switch, expected, start_oid)
+    head = repo.state().head
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "name": name,
+        "switched": switch,
+        "head": _head_payload(head),
+    }
+
+
+def branch_switch_payload(repo: Repository, params: dict) -> dict:
+    branch = _local_branch(repo, params.get("name"))
+    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    current = repo.state().head
+    if current.branch == branch.name:
+        raise GitFailure(f"当前已经位于分支 {branch.name}。")
+    if _branch_checked_out_elsewhere(repo, branch.name):
+        raise GitFailure(f"分支 {branch.name} 正在其他 worktree 中检出，无法在当前工作区重复切换。")
+    repo.switch_branch(branch, expected)
+    head = repo.state().head
+    return {"schemaVersion": SCHEMA_VERSION, "name": branch.name, "head": _head_payload(head)}
+
+
+def branch_merge_payload(repo: Repository, params: dict) -> dict:
+    branch = _local_branch(repo, params.get("name"))
+    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    repo.merge_branch(branch, expected)
+    head = repo.state().head
+    return {"schemaVersion": SCHEMA_VERSION, "name": branch.name, "head": _head_payload(head)}
+
+
+def branch_delete_payload(repo: Repository, params: dict) -> dict:
+    branch = _local_branch(repo, params.get("name"))
+    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    if expected.branch == branch.name:
+        raise GitFailure("不能删除当前分支。")
+    if _branch_checked_out_elsewhere(repo, branch.name):
+        raise GitFailure(f"分支 {branch.name} 正在 worktree 中检出，无法删除。")
+    repo.delete_branch(branch, expected)
+    head = repo.state().head
+    return {"schemaVersion": SCHEMA_VERSION, "name": branch.name, "head": _head_payload(head)}
+
+
+def restore_plan_payload(repo: Repository, params: dict) -> dict:
+    commit = _find_commit(repo, params.get("oid"))
+    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    plan = repo.plan_restore(commit, expected)
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "target": {"oid": commit.oid, "subject": commit.subject},
+        "head": _head_payload(plan.head),
+        "files": [{
+            "path": path,
+            "status": kind,
+            "statusName": ACTION_NAMES.get(kind, kind),
+        } for kind, path in plan.files],
+    }
+
+
+def restore_payload(repo: Repository, params: dict) -> dict:
+    commit = _find_commit(repo, params.get("oid"))
+    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    plan = repo.plan_restore(commit, expected)
+    changed = bool(plan.files)
+    if changed:
+        repo.restore(plan)
+    head = repo.state().head
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "target": {"oid": commit.oid, "subject": commit.subject},
+        "changed": changed,
+        "files": len(plan.files),
+        "head": _head_payload(head),
+    }
+
+
+def classify_commit_payload(repo: Repository, profile: Collaborators, params: dict, save_profile) -> dict:
+    commit = _find_commit(repo, params.get("oid"))
+    role = params.get("role")
+    if not isinstance(role, str):
+        raise ValueError("归类无效。")
+    if role and role not in profile.role_order():
+        raise GitFailure("未知归类，请重新选择。")
+    overrides = dict(profile.overrides)
+    if role:
+        overrides[commit.oid] = role
+    else:
+        overrides.pop(commit.oid, None)
+    updated = replace(profile, overrides=overrides)
+    save_profile(updated)
+    actual = updated.role(commit)
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "oid": commit.oid,
+        "role": actual,
+        "roleName": updated.role_name(actual),
+        "color": updated.role_color(actual),
+        "unmarked": updated.is_unmarked(commit),
+        "overridden": updated.override_for(commit) is not None,
+    }
+
+
 class SidecarService:
-    def __init__(self, repo: Repository | None = None, profile_loader=None):
+    def __init__(self, repo: Repository | None = None, profile_loader=None, profile_saver=None):
         self.repo = repo
         self._profile_loader = profile_loader
+        self._profile_saver = profile_saver
 
     def _require_repo(self) -> Repository:
         if self.repo is None:
@@ -440,7 +645,17 @@ class SidecarService:
         return self.repo
 
     def _profile(self) -> Collaborators:
-        return (self._profile_loader or load_profile)()
+        if self._profile_loader is not None:
+            return self._profile_loader()
+        repo = self.repo
+        return load_profile(repo.root if repo is not None else None)
+
+    def _save_profile(self, profile: Collaborators) -> None:
+        if self._profile_saver is not None:
+            self._profile_saver(profile)
+            return
+        repo = self._require_repo()
+        save_profile(repo.root, profile)
 
     def _open(self, path: str) -> dict:
         folder = Path(path).expanduser() if path else Path.cwd()
@@ -459,6 +674,10 @@ class SidecarService:
     def _commit(self, params: dict) -> dict:
         return commit_payload(self._require_repo(), self._profile(), params)
 
+    def _classify_commit(self, params: dict) -> dict:
+        repo = self._require_repo()
+        return classify_commit_payload(repo, self._profile(), params, self._save_profile)
+
     def dispatch(self, method: str, params: dict) -> dict:
         if method == "hello":
             return {"schemaVersion": SCHEMA_VERSION}
@@ -476,6 +695,20 @@ class SidecarService:
             return self._commit_context(params)
         if method == "commit":
             return self._commit(params)
+        if method == "classify_commit":
+            return self._classify_commit(params)
+        if method == "branch_create":
+            return branch_create_payload(self._require_repo(), params)
+        if method == "branch_switch":
+            return branch_switch_payload(self._require_repo(), params)
+        if method == "branch_merge":
+            return branch_merge_payload(self._require_repo(), params)
+        if method == "branch_delete":
+            return branch_delete_payload(self._require_repo(), params)
+        if method == "restore_plan":
+            return restore_plan_payload(self._require_repo(), params)
+        if method == "restore_commit":
+            return restore_payload(self._require_repo(), params)
         raise ValueError(f"不支持的操作：{method}")
 
 

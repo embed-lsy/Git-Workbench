@@ -5,9 +5,22 @@ import * as vscode from "vscode";
 import { BackendClient } from "./backend";
 import { launchDesktop } from "./desktop";
 import { DiffContentProvider } from "./diff";
-import type { HostToWebviewMessage, TaskItem, TaskPanelState, WebviewToHostMessage } from "./protocol";
+import type {
+  CommitActionHead,
+  HostToWebviewMessage,
+  LocalBranch,
+  TaskItem,
+  TaskPanelState,
+  WebviewToHostMessage,
+} from "./protocol";
 
 const TASK_POLL_INTERVAL_MS = 20_000;
+
+interface ActionOutcome {
+  message: string;
+  resetCommit: boolean;
+  refreshTasks: boolean;
+}
 
 function workspaceRoot(): string | undefined {
   const folders = vscode.workspace.workspaceFolders ?? [];
@@ -41,6 +54,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
   private lastState: TaskPanelState | null = null;
   private refreshing = false;
   private refreshQueued = false;
+  private actionBusy = false;
   private refreshTimer?: NodeJS.Timeout;
   private pollTimer?: NodeJS.Timeout;
   private gitDisposables: vscode.Disposable[] = [];
@@ -297,6 +311,268 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     }
   }
 
+  private async actionSnapshot(backend: BackendClient, expectedHead: CommitActionHead) {
+    const snapshot = await backend.history(1);
+    if (!expectedHead.oid || snapshot.head !== expectedHead.oid || (snapshot.branch || null) !== expectedHead.branch) {
+      throw new Error("当前分支或提交已变化，请刷新后重试。");
+    }
+    return snapshot;
+  }
+
+  private async chooseBranch(branches: LocalBranch[], title: string, placeHolder: string): Promise<LocalBranch | null> {
+    if (branches.length === 1) {
+      return branches[0];
+    }
+    const picked = await vscode.window.showQuickPick(
+      branches.map((branch) => ({ label: branch.name, description: "本地分支", branch })),
+      { title, placeHolder },
+    );
+    return picked?.branch ?? null;
+  }
+
+  private async runCommitAction(
+    backend: BackendClient,
+    message: Extract<WebviewToHostMessage, { type: "commitAction" }>,
+  ): Promise<ActionOutcome | null> {
+    const snapshot = await this.actionSnapshot(backend, message.expectedHead);
+    const expectedHead = message.expectedHead;
+    const short = message.oid.slice(0, 7);
+    switch (message.action) {
+      case "restore": {
+        const plan = await backend.restorePlan({ oid: message.oid, expectedHead });
+        if (plan.files.length === 0) {
+          return { message: `当前文件已与提交 ${short} 一致，无需回退`, resetCommit: false, refreshTasks: false };
+        }
+        const listed = plan.files.slice(0, 30).map((file) => `${file.statusName}  ${file.path}`);
+        if (plan.files.length > 30) {
+          listed.push(`… 其余 ${plan.files.length - 30} 个文件`);
+        }
+        const detail = [
+          `将工作区内容恢复为提交 ${short}（${plan.target.subject}），并新增一条恢复提交，不改写已有历史。`,
+          `以下 ${plan.files.length} 个文件将变动：`,
+          ...listed,
+        ].join("\n");
+        const choice = await vscode.window.showWarningMessage(
+          `回退工作区到提交 ${short}？`,
+          { modal: true, detail },
+          "回退并创建恢复提交",
+        );
+        if (!choice) {
+          return null;
+        }
+        const result = await backend.restoreCommit({ oid: message.oid, expectedHead });
+        if (!result.changed) {
+          return { message: `当前文件已与提交 ${short} 一致，无需回退`, resetCommit: false, refreshTasks: false };
+        }
+        return {
+          message: `已回退到提交 ${short}，并创建恢复提交 ${result.head.oid.slice(0, 7)}`,
+          resetCommit: true,
+          refreshTasks: true,
+        };
+      }
+      case "createBranch": {
+        const name = await vscode.window.showInputBox({
+          title: "从此提交新建分支",
+          prompt: `基于提交 ${short} 创建分支`,
+          placeHolder: "例如 feature/driver",
+          validateInput: (value) => {
+            const trimmed = value.trim();
+            if (!trimmed) {
+              return "请输入分支名";
+            }
+            if (trimmed.startsWith("-")) {
+              return "分支名不能以 - 开头";
+            }
+            return undefined;
+          },
+        });
+        if (name === undefined) {
+          return null;
+        }
+        const branchName = name.trim();
+        const choice = await vscode.window.showInformationMessage(
+          `基于提交 ${short} 创建分支「${branchName}」？`,
+          {
+            modal: true,
+            detail: "创建并切换会立即检出该提交的工作区内容；仅创建不会改动当前工作区和 HEAD。",
+          },
+          "创建并切换",
+          "仅创建",
+        );
+        if (!choice) {
+          return null;
+        }
+        const switchBranch = choice === "创建并切换";
+        const result = await backend.createBranch({
+          name: branchName,
+          startOid: message.oid,
+          switch: switchBranch,
+          expectedHead,
+        });
+        return {
+          message: switchBranch ? `已创建并切换到分支 ${result.name}` : `已创建分支 ${result.name}`,
+          resetCommit: switchBranch,
+          refreshTasks: true,
+        };
+      }
+      case "switchBranch": {
+        const branches = snapshot.localBranches.filter((branch) => branch.oid === message.oid && !branch.current);
+        if (branches.length === 0) {
+          throw new Error("该提交没有可切换的其他本地分支。");
+        }
+        const branch = await this.chooseBranch(branches, "切换分支", "选择要切换到的本地分支");
+        if (!branch) {
+          return null;
+        }
+        const context = await backend.commitContext([]);
+        if (context.attribution.pending.length > 0) {
+          const pending = context.attribution.pending.map((item) => `${item.agentId} ${item.count}`).join("、");
+          const confirm = await vscode.window.showWarningMessage(
+            `当前分支还有 Agent 文件登记（${pending}）`,
+            {
+              modal: true,
+              detail: `切换到分支 ${branch.name} 后，这些登记会保留在原分支但不生效；切回后会重新检查文件内容。`,
+            },
+            "继续切换",
+          );
+          if (!confirm) {
+            return null;
+          }
+        }
+        const result = await backend.switchBranch({ name: branch.name, expectedHead });
+        return {
+          message: `已切换到分支 ${result.head.branch ?? result.name}`,
+          resetCommit: true,
+          refreshTasks: true,
+        };
+      }
+      case "mergeBranch": {
+        if (!snapshot.branch || snapshot.detached) {
+          throw new Error("当前 HEAD 未指向分支，无法合并分支。");
+        }
+        const branches = snapshot.localBranches.filter((branch) => branch.oid === message.oid && !branch.current);
+        if (branches.length === 0) {
+          throw new Error("该提交没有可合并到当前分支的其他本地分支。");
+        }
+        const branch = await this.chooseBranch(branches, "合并分支", "选择要合并到当前分支的本地分支");
+        if (!branch) {
+          return null;
+        }
+        const confirm = await vscode.window.showWarningMessage(
+          `将分支 ${branch.name} 合并到当前分支 ${snapshot.branch}？`,
+          {
+            modal: true,
+            detail: "合并前要求工作区干净。若发生冲突，请到 IDE 内置 Git 或桌面端处理冲突，或取消合并。",
+          },
+          "合并",
+        );
+        if (!confirm) {
+          return null;
+        }
+        const result = await backend.mergeBranch({ name: branch.name, expectedHead });
+        return {
+          message: `已将分支 ${branch.name} 合并到 ${result.head.branch ?? snapshot.branch}`,
+          resetCommit: true,
+          refreshTasks: true,
+        };
+      }
+      case "deleteBranch": {
+        if (!snapshot.branch || snapshot.detached) {
+          throw new Error("当前 HEAD 未指向分支，无法删除本地分支。");
+        }
+        const branches = snapshot.localBranches.filter((branch) => branch.oid === message.oid && !branch.current);
+        if (branches.length === 0) {
+          throw new Error("该提交没有可删除的其他本地分支。");
+        }
+        const branch = await this.chooseBranch(branches, "删除分支", "选择要删除的本地分支");
+        if (!branch) {
+          return null;
+        }
+        const confirm = await vscode.window.showWarningMessage(
+          `删除本地分支 ${branch.name}？`,
+          {
+            modal: true,
+            detail: `仅删除已合并到当前分支 ${snapshot.branch} 的本地分支；未合并或正在其他 worktree 中检出的分支不会被删除。`,
+          },
+          "删除分支",
+        );
+        if (!confirm) {
+          return null;
+        }
+        const result = await backend.deleteBranch({ name: branch.name, expectedHead });
+        return {
+          message: `已删除本地分支 ${result.name}`,
+          resetCommit: false,
+          refreshTasks: true,
+        };
+      }
+      case "classify": {
+        if (snapshot.roleOptions.length === 0) {
+          throw new Error("当前没有可用的归属角色。");
+        }
+        const picked = await vscode.window.showQuickPick(
+          snapshot.roleOptions.map((role) => ({
+            label: role.name,
+            description: role.role === "mine"
+              ? "本人提交"
+              : role.role.startsWith("agent:")
+                ? "Agent"
+                : role.role === "other"
+                  ? "其他"
+                  : "待归类",
+            role,
+          })),
+          { title: `归类提交 ${short}`, placeHolder: "选择该提交的归属" },
+        );
+        if (!picked) {
+          return null;
+        }
+        const result = await backend.classifyCommit({ oid: message.oid, role: picked.role.role });
+        return {
+          message: `已将提交 ${short} 归类为 ${result.roleName}`,
+          resetCommit: false,
+          refreshTasks: false,
+        };
+      }
+      case "clearClassification": {
+        await backend.classifyCommit({ oid: message.oid, role: "" });
+        return {
+          message: `已清除提交 ${short} 的本机归类`,
+          resetCommit: false,
+          refreshTasks: false,
+        };
+      }
+    }
+  }
+
+  private async handleCommitAction(
+    message: Extract<WebviewToHostMessage, { type: "commitAction" }>,
+  ): Promise<void> {
+    if (this.actionBusy) {
+      this.post({ type: "error", message: "正在处理其他提交操作，请稍候。" });
+      return;
+    }
+    this.actionBusy = true;
+    try {
+      const backend = await this.ensureBackend();
+      const outcome = await this.runCommitAction(backend, message);
+      if (!outcome) {
+        return;
+      }
+      if (outcome.refreshTasks) {
+        await this.refresh();
+      }
+      this.post({ type: "workspaceChanged", resetCommit: outcome.resetCommit });
+      this.post({ type: "notice", message: outcome.message });
+    } catch (error) {
+      await this.refresh();
+      this.postError(error);
+      this.post({ type: "workspaceChanged", resetCommit: false });
+    } finally {
+      this.actionBusy = false;
+    }
+  }
+
   async openDesktop(): Promise<void> {
     try {
       const root = workspaceRoot();
@@ -345,6 +621,9 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         return;
       case "commit":
         await this.commit(message);
+        return;
+      case "commitAction":
+        await this.handleCommitAction(message);
         return;
       case "openDesktop":
         await this.openDesktop();

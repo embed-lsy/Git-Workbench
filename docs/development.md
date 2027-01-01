@@ -32,7 +32,7 @@ python -m git_workbench "path/to/repository"
 python -m unittest discover -s tests -v
 ```
 
-当前测试基线为 107 项。Git 操作用例在系统临时目录创建独立仓库，界面用例使用测试数据和临时配置。真实仓库验证应使用专门的测试仓库，不要指向正在工作的项目。
+当前测试基线为 113 项。Git 操作用例在系统临时目录创建独立仓库，界面用例使用测试数据和临时配置。真实仓库验证应使用专门的测试仓库，不要指向正在工作的项目。
 
 测试文件按职责划分如下。
 
@@ -46,7 +46,7 @@ python -m unittest discover -s tests -v
 | `tests/test_ui.py` | 主窗口流程、设置、页面布局、未标记筛选、报告导出、刷新控制和外部编辑器入口 |
 | `tests/test_boot.py` | 开机动画状态和偏好判断 |
 | `tests/test_collaboration_upgrade.py` | 结构化身份、正式邮箱迁移、文件登记、worktree、命令行入口和自动归属提交 |
-| `tests/test_serve.py` | 编辑器扩展侧车协议、多 worktree 任务、跨任务路径重叠、待提交登记、提交图配色与协作者归属、变更文件和前后内容校验、身份提交、清理登记和命令行 `serve` 入口 |
+| `tests/test_serve.py` | 编辑器扩展侧车协议、多 worktree 任务、跨任务路径重叠、待提交登记、提交图配色与协作者归属、变更文件和前后内容校验、身份提交、提交节点安全回退与分支操作、本机归类持久化、清理登记和命令行 `serve` 入口 |
 | `tests/test_external_editor.py` | 外部编辑器检测、自定义命令占位符和启动失败处理 |
 
 ## 分支协作
@@ -108,4 +108,4 @@ npm run typecheck
 npm run package:vsix
 ```
 
-VSIX 输出在 `vscode-extension/` 目录下。扩展 0.3.0 使用侧车协议版本 3；使用发行包作为侧车时，需要先重新运行 `build-desktop.ps1` 更新 `git-workbench.exe`，或把 `gitWorkBench.backendCommand` 指向包含新接口的源码/可执行文件。完整说明见 [编辑器扩展](extension.md)。
+VSIX 输出在 `vscode-extension/` 目录下。扩展 0.4.0 使用侧车协议版本 4；使用发行包作为侧车时，需要先重新运行 `build-desktop.ps1` 更新 `git-workbench.exe`，或把 `gitWorkBench.backendCommand` 指向包含新接口的源码/可执行文件。完整说明见 [编辑器扩展](extension.md)。

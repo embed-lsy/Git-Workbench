@@ -1,6 +1,8 @@
 import "./style.css";
 import type {
   ChangeItem,
+  CommitAction,
+  CommitActionHead,
   CommitContextState,
   CommitFile,
   CommitFilesState,
@@ -34,6 +36,12 @@ interface CommitFileEntry {
   error: string;
 }
 
+interface ContextMenuState {
+  oid: string;
+  x: number;
+  y: number;
+}
+
 const HISTORY_PAGE = 60;
 const HISTORY_MAX = 200;
 
@@ -52,6 +60,7 @@ let historyError: string | null = null;
 let historyLoading = false;
 let historyLimit = HISTORY_PAGE;
 let expandedOid: string | null = null;
+let contextMenu: ContextMenuState | null = null;
 const filesCache = new Map<string, CommitFileEntry>();
 
 let commitContext: CommitContextState | null = null;
@@ -184,6 +193,7 @@ function resetCommitState(): void {
   historyLoading = false;
   historyLimit = HISTORY_PAGE;
   expandedOid = null;
+  contextMenu = null;
   filesCache.clear();
   commitContext = null;
   contextError = null;
@@ -405,6 +415,7 @@ function openCommitDialog(): void {
   }
   const ctx = commitContext;
   const forced = ctx.attribution.forcedAgent;
+  contextMenu = null;
   dialogOpen = true;
   if (forced) {
     dialogKind = "agent";
@@ -455,6 +466,7 @@ function submitCommit(): void {
 }
 
 function toggleCommit(oid: string): void {
+  contextMenu = null;
   if (expandedOid === oid) {
     expandedOid = null;
     render();
@@ -474,10 +486,102 @@ function ensureFiles(oid: string, force = false): void {
   send({ type: "loadCommitFiles", oid });
 }
 
+function openContextMenu(oid: string, x: number, y: number): void {
+  if (!history || !history.commits.some((commit) => commit.oid === oid)) {
+    return;
+  }
+  contextMenu = { oid, x, y };
+  render();
+}
+
+function closeContextMenu(restoreRow = false): void {
+  if (!contextMenu) {
+    return;
+  }
+  const oid = contextMenu.oid;
+  contextMenu = null;
+  render();
+  if (restoreRow) {
+    app.querySelector<HTMLElement>(`[data-focus-key="commit:${oid}"]`)?.focus({ preventScroll: true });
+  }
+}
+
+function triggerCommitAction(action: CommitAction): void {
+  if (!contextMenu || !history || !history.head) {
+    return;
+  }
+  const oid = contextMenu.oid;
+  const expectedHead: CommitActionHead = { branch: history.branch || null, oid: history.head };
+  contextMenu = null;
+  render();
+  send({ type: "commitAction", action, oid, expectedHead });
+}
+
+function renderContextMenu(state: ContextMenuState): HTMLElement | null {
+  if (!history) {
+    return null;
+  }
+  const commit = history.commits.find((item) => item.oid === state.oid);
+  if (!commit) {
+    return null;
+  }
+  const menu = el("div", "context-menu");
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "提交操作");
+  menu.style.left = `${state.x}px`;
+  menu.style.top = `${state.y}px`;
+  menu.append(el("div", "context-menu-title", `提交 ${commit.oid.slice(0, 7)}`));
+
+  const addItem = (action: CommitAction, label: string, disabled = false, reason = "") => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "context-menu-item";
+    item.textContent = label;
+    item.disabled = disabled;
+    item.setAttribute("role", "menuitem");
+    item.dataset.focusKey = `context-menu:${action}`;
+    if (reason) {
+      item.title = reason;
+    }
+    item.addEventListener("click", () => triggerCommitAction(action));
+    menu.append(item);
+  };
+  const addSeparator = () => menu.append(el("div", "context-menu-separator"));
+
+  const branches = history.localBranches.filter((branch) => branch.oid === commit.oid);
+  const others = branches.filter((branch) => !branch.current);
+  const currentBranch = history.branch && !history.detached ? history.branch : "";
+  const noBranchReason = branches.length === 0 ? "该提交没有本地分支" : "该提交只包含当前分支";
+
+  addItem("restore", "回退到此提交…");
+  addSeparator();
+  addItem("createBranch", "从此提交新建分支…");
+  addItem("switchBranch", "切换分支…", others.length === 0, others.length === 0 ? noBranchReason : "");
+  addItem(
+    "mergeBranch",
+    "合并分支到当前分支…",
+    others.length === 0 || !currentBranch,
+    !currentBranch ? "当前 HEAD 未指向本地分支" : others.length === 0 ? noBranchReason : "",
+  );
+  addItem(
+    "deleteBranch",
+    "删除分支…",
+    others.length === 0 || !currentBranch,
+    !currentBranch ? "当前 HEAD 未指向本地分支" : others.length === 0 ? noBranchReason : "",
+  );
+  addSeparator();
+  addItem("classify", commit.overridden ? "更改本机归类…" : "归类为…");
+  if (commit.overridden) {
+    addItem("clearClassification", "清除本机归类");
+  }
+  return menu;
+}
+
 function switchTab(tab: Tab): void {
   if (activeTab === tab) {
     return;
   }
+  contextMenu = null;
   activeTab = tab;
   resetScroll = true;
   if (tab === "commit") {
@@ -1014,8 +1118,12 @@ function renderCommitBlock(commit: HistoryCommit, graphWidth: number): HTMLEleme
   row.type = "button";
   row.className = `commit-row${expanded ? " expanded" : ""}`;
   row.dataset.focusKey = `commit:${commit.oid}`;
-  row.title = `${commit.subject}\n${commit.author} · ${commit.date}\n${commit.oid}${commit.refs ? `\n${commit.refs}` : ""}`;
+  row.title = `${commit.subject}\n${commit.author} · ${commit.date}\n${commit.oid}${commit.refs ? `\n${commit.refs}` : ""}\n右键可回退、操作分支或归类`;
   row.addEventListener("click", () => toggleCommit(commit.oid));
+  row.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    openContextMenu(commit.oid, event.clientX, event.clientY);
+  });
   row.append(graphSvg(commit, graphWidth));
 
   const info = el("div", "commit-info");
@@ -1174,9 +1282,27 @@ function render(): void {
     wrapper.append(renderCommitDialog());
   }
   app.append(wrapper);
+  let menuNode: HTMLElement | null = null;
+  if (contextMenu && activeTab === "commit") {
+    menuNode = renderContextMenu(contextMenu);
+    if (menuNode) {
+      app.append(menuNode);
+      const rect = menuNode.getBoundingClientRect();
+      const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - rect.width - 8));
+      const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - rect.height - 8));
+      menuNode.style.left = `${left}px`;
+      menuNode.style.top = `${top}px`;
+    }
+  }
   restoreScrollables(scrollables);
   const restored = restoreFocus(focus);
-  if (dialogOpen && !restored) {
+  if (menuNode) {
+    const focusedMenu = document.activeElement instanceof HTMLElement
+      && document.activeElement.closest(".context-menu") !== null;
+    if (!focusedMenu) {
+      menuNode.querySelector<HTMLButtonElement>(".context-menu-item:not(:disabled)")?.focus({ preventScroll: true });
+    }
+  } else if (dialogOpen && !restored) {
     const autofocus = app.querySelector<HTMLElement>("[data-dialog-autofocus]");
     autofocus?.focus({ preventScroll: true });
   }
@@ -1223,6 +1349,7 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
       render();
       break;
     case "notice":
+      error = null;
       setNotice(message.message);
       desktopBusy = false;
       render();
@@ -1322,6 +1449,26 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
       render();
       break;
     }
+    case "workspaceChanged": {
+      contextMenu = null;
+      if (message.resetCommit) {
+        commitMessage = "";
+        selectedPaths = new Set<string>();
+        dialogOpen = false;
+        dialogKind = null;
+        dialogAgentId = null;
+        lastForcedId = null;
+        attributionReady = false;
+        commitContext = null;
+        contextError = null;
+        contextLoading = false;
+        pendingContextKey = "";
+      }
+      requestHistory();
+      requestContext();
+      render();
+      break;
+    }
   }
 });
 
@@ -1329,7 +1476,46 @@ window.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && dialogOpen && !commitBusy) {
     closeCommitDialog();
     render();
+    return;
   }
+  if (event.key === "Escape" && contextMenu) {
+    event.preventDefault();
+    closeContextMenu(true);
+    return;
+  }
+  if (!contextMenu) {
+    return;
+  }
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") {
+    return;
+  }
+  const items = Array.from(app.querySelectorAll<HTMLButtonElement>(".context-menu-item:not(:disabled)"));
+  if (items.length === 0) {
+    return;
+  }
+  event.preventDefault();
+  const index = items.indexOf(document.activeElement as HTMLButtonElement);
+  let next = 0;
+  if (event.key === "End") {
+    next = items.length - 1;
+  } else if (event.key === "ArrowDown") {
+    next = index < 0 ? 0 : (index + 1) % items.length;
+  } else if (event.key === "ArrowUp") {
+    next = index < 0 ? items.length - 1 : (index - 1 + items.length) % items.length;
+  }
+  items[next]?.focus({ preventScroll: true });
+});
+
+window.addEventListener("click", (event) => {
+  if (!contextMenu) {
+    return;
+  }
+  const target = event.target;
+  if (target instanceof Element && target.closest(".context-menu")) {
+    return;
+  }
+  contextMenu = null;
+  render();
 });
 
 render();

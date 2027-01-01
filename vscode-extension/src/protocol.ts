@@ -52,6 +52,7 @@ export interface HistoryCommit {
   roleName: string;
   color: string;
   unmarked: boolean;
+  overridden: boolean;
   lane: number;
   laneColor: string;
   edges: CommitEdge[];
@@ -64,6 +65,18 @@ export interface HistoryLegend {
   count: number;
 }
 
+export interface LocalBranch {
+  name: string;
+  oid: string;
+  current: boolean;
+}
+
+export interface RoleOption {
+  role: string;
+  name: string;
+  color: string;
+}
+
 export interface HistoryState {
   schemaVersion: number;
   root: string;
@@ -72,6 +85,8 @@ export interface HistoryState {
   detached: boolean;
   head: string;
   commits: HistoryCommit[];
+  localBranches: LocalBranch[];
+  roleOptions: RoleOption[];
   graphWidth: number;
   more: boolean;
   legend: HistoryLegend[];
@@ -159,6 +174,63 @@ export interface CommitResult {
   identity: { kind: "me" | "agent"; id?: string; name?: string };
 }
 
+export interface CommitActionHead {
+  branch: string | null;
+  oid: string;
+}
+
+export type CommitAction =
+  | "restore"
+  | "createBranch"
+  | "switchBranch"
+  | "mergeBranch"
+  | "deleteBranch"
+  | "classify"
+  | "clearClassification";
+
+export interface BranchActionResult {
+  schemaVersion: number;
+  name: string;
+  switched?: boolean;
+  head: CommitActionHead;
+}
+
+export interface RestoreTarget {
+  oid: string;
+  subject: string;
+}
+
+export interface RestoreFile {
+  path: string;
+  status: string;
+  statusName: string;
+}
+
+export interface RestorePlan {
+  schemaVersion: number;
+  target: RestoreTarget;
+  head: CommitActionHead;
+  files: RestoreFile[];
+}
+
+export interface RestoreResult {
+  schemaVersion: number;
+  target: RestoreTarget;
+  changed: boolean;
+  files: number;
+  head: CommitActionHead;
+}
+
+export interface ClassifyResult {
+  schemaVersion: number;
+  oid: string;
+  role: string;
+  roleName: string;
+  color: string;
+  unmarked: boolean;
+  overridden: boolean;
+}
+
 export type WebviewToHostMessage =
   | { type: "ready" }
   | { type: "refresh" }
@@ -173,7 +245,13 @@ export type WebviewToHostMessage =
       paths: string[];
       message: string;
       identity: CommitIdentity;
-      expectedHead: { branch: string | null; oid: string };
+      expectedHead: CommitActionHead;
+    }
+  | {
+      type: "commitAction";
+      action: CommitAction;
+      oid: string;
+      expectedHead: CommitActionHead;
     }
   | { type: "openDesktop" };
 
@@ -185,4 +263,5 @@ export type HostToWebviewMessage =
   | { type: "history"; history: HistoryState | null; error?: string }
   | { type: "commitFiles"; oid: string; files: CommitFilesState | null; error?: string }
   | { type: "commitContext"; paths: string[]; context: CommitContextState | null; error?: string }
-  | { type: "committed"; result: CommitResult };
+  | { type: "committed"; result: CommitResult }
+  | { type: "workspaceChanged"; resetCommit: boolean };

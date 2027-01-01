@@ -109,11 +109,11 @@ Qt 在 Windows 上使用当前用户配置存储这些数据。仓库级 worktre
 
 `vscode-extension/` 是 Trae / VS Code 扩展，界面由 Vite 打包的 Webview（TypeScript 原生 DOM/CSS）承载。扩展宿主负责启动侧车、定时和事件刷新、打开任务文件及工作树窗口、创建对比虚拟文档和启动桌面客户端。Webview 只通过 `postMessage` 与扩展宿主通信，不直接访问文件系统或 Git。
 
-Webview 保留 **任务** 页的多 worktree 任务卡片和跨任务路径重叠提醒，并新增 **提交** 页：工作区文件勾选与身份选择提交、提交图与按角色着色、展开提交文件、并排差异对比、加载更多和打开桌面客户端。提交图布局和颜色由侧车计算后返回，Webview 只按返回的泳道、连线和节点颜色绘制 SVG，不重复实现归属或图布局算法。
+Webview 保留 **任务** 页的多 worktree 任务卡片和跨任务路径重叠提醒，并新增 **提交** 页：工作区文件勾选与身份选择提交、提交图与按角色着色、展开提交文件、并排差异对比、提交节点右键菜单（安全回退、新建/切换/合并/删除节点本地分支、本机归类）、加载更多和打开桌面客户端。提交图布局和颜色由侧车计算后返回，Webview 只按返回的泳道、连线和节点颜色绘制 SVG，不重复实现归属或图布局算法；右键菜单只发送操作意图，分支名输入、分支选择和危险操作确认使用 IDE 原生对话框，由扩展宿主调用侧车。
 
-侧车 `git_workbench.serve` 由扩展宿主以子进程启动，通过 stdin/stdout 读写 JSON 行协议（当前协议版本 3，方法 `hello`、`open`、`tasks`、`history`、`commit_files`、`commit_file_content`、`commit_context`、`commit`）。侧车复用 `worktrees` 的多任务状态和路径重叠检测、`claims` 的文件登记、`committing` 的提交归属规则、`collaboration` 的角色颜色和 `gitrepo` 的历史与提交操作，并以只读方式读取 `QSettings` 中共享的协作者配置。`python -m git_workbench.serve`、`python -m git_workbench.cli serve` 和发行版 `git-workbench serve` 提供同一入口。
+侧车 `git_workbench.serve` 由扩展宿主以子进程启动，通过 stdin/stdout 读写 JSON 行协议（当前协议版本 4，方法 `hello`、`open`、`tasks`、`history`、`commit_files`、`commit_file_content`、`commit_context`、`commit`、`classify_commit`、`branch_create`、`branch_switch`、`branch_merge`、`branch_delete`、`restore_plan`、`restore_commit`）。侧车复用 `worktrees` 的多任务状态和路径重叠检测、`claims` 的文件登记、`committing` 的提交归属规则、`collaboration` 的角色颜色和 `gitrepo` 的历史、分支、恢复与提交操作，并通过与桌面端相同的 `QSettings` 项目级配置读取和保存手动归类；所有写操作都校验预期 HEAD 并复用桌面端的安全检查。`python -m git_workbench.serve`、`python -m git_workbench.cli serve` 和发行版 `git-workbench serve` 提供同一入口。
 
-变更文件对比通过扩展注册的 `git-workbench-diff` 虚拟文档内容提供器实现，扩展宿主读取第一父提交和该提交两侧内容，再调用 IDE 差异编辑器打开新标签页；虚拟 URI 只含内部序号和文件名，不包含本机绝对路径，内容仅保存在扩展宿主内存中。二进制和超大文件返回标记后由宿主提示，不展开对比。合并冲突编辑、分支操作和远程操作仍由 IDE 内置 Git 与桌面端负责。桌面端合并操作栏的 **用外部编辑器打开…** 复用 `external_editor.py` 检测本机 VS Code / Trae 并支持自定义命令。
+变更文件对比通过扩展注册的 `git-workbench-diff` 虚拟文档内容提供器实现，扩展宿主读取第一父提交和该提交两侧内容，再调用 IDE 差异编辑器打开新标签页；虚拟 URI 只含内部序号和文件名，不包含本机绝对路径，内容仅保存在扩展宿主内存中。二进制和超大文件返回标记后由宿主提示，不展开对比。合并冲突编辑和远程操作仍由 IDE 内置 Git 与桌面端负责。桌面端合并操作栏的 **用外部编辑器打开…** 复用 `external_editor.py` 检测本机 VS Code / Trae 并支持自定义命令。
 
 ## 界面与动效
 

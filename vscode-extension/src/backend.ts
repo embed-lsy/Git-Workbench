@@ -3,12 +3,17 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import type {
+  BranchActionResult,
+  ClassifyResult,
+  CommitActionHead,
   CommitContextState,
   CommitFileContentState,
   CommitFilesState,
   CommitIdentity,
   CommitResult,
   HistoryState,
+  RestorePlan,
+  RestoreResult,
   TaskPanelState,
 } from "./protocol";
 
@@ -216,9 +221,42 @@ export class BackendClient {
     paths: string[];
     message: string;
     identity: CommitIdentity;
-    expectedHead: { branch: string | null; oid: string };
+    expectedHead: CommitActionHead;
   }): Promise<CommitResult> {
     return this.request<CommitResult>("commit", args);
+  }
+
+  createBranch(args: {
+    name: string;
+    startOid: string;
+    switch: boolean;
+    expectedHead: CommitActionHead;
+  }): Promise<BranchActionResult> {
+    return this.request<BranchActionResult>("branch_create", args);
+  }
+
+  switchBranch(args: { name: string; expectedHead: CommitActionHead }): Promise<BranchActionResult> {
+    return this.request<BranchActionResult>("branch_switch", args);
+  }
+
+  mergeBranch(args: { name: string; expectedHead: CommitActionHead }): Promise<BranchActionResult> {
+    return this.request<BranchActionResult>("branch_merge", args);
+  }
+
+  deleteBranch(args: { name: string; expectedHead: CommitActionHead }): Promise<BranchActionResult> {
+    return this.request<BranchActionResult>("branch_delete", args);
+  }
+
+  restorePlan(args: { oid: string; expectedHead: CommitActionHead }): Promise<RestorePlan> {
+    return this.request<RestorePlan>("restore_plan", args);
+  }
+
+  restoreCommit(args: { oid: string; expectedHead: CommitActionHead }): Promise<RestoreResult> {
+    return this.request<RestoreResult>("restore_commit", args);
+  }
+
+  classifyCommit(args: { oid: string; role: string }): Promise<ClassifyResult> {
+    return this.request<ClassifyResult>("classify_commit", args);
   }
 
   dispose(): void {

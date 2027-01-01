@@ -74,7 +74,7 @@ class SidecarServiceTests(SidecarFixture):
         opened = self.request(service, "open", path=str(self.root))
         self.assertTrue(opened["ok"], opened)
         result = opened["result"]
-        self.assertEqual(result["schemaVersion"], 3)
+        self.assertEqual(result["schemaVersion"], 4)
         self.assertEqual(result["name"], "project")
         self.assertEqual(len(result["tasks"]), 2)
         main_task = next(item for item in result["tasks"] if item["isMain"])
@@ -134,7 +134,7 @@ class SidecarServiceTests(SidecarFixture):
             cwd=str(project_root), check=True,
         )
         lines = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
-        self.assertEqual(lines[0], {"id": 1, "ok": True, "result": {"schemaVersion": 3}})
+        self.assertEqual(lines[0], {"id": 1, "ok": True, "result": {"schemaVersion": 4}})
         self.assertEqual(lines[1]["result"]["name"], "project")
         self.assertEqual(lines[1]["result"]["tasks"][0]["branch"], "main")
 
@@ -159,15 +159,25 @@ class SidecarServiceTests(SidecarFixture):
         response = self.request(service, "history", limit=10)
         self.assertTrue(response["ok"], response)
         history = response["result"]
-        self.assertEqual(history["schemaVersion"], 3)
+        self.assertEqual(history["schemaVersion"], 4)
         self.assertEqual(history["branch"], "main")
         self.assertFalse(history["detached"])
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual(history["localBranches"], [{"name": "main", "oid": head, "current": True}])
+        self.assertEqual(history["roleOptions"], [
+            {"role": "mine", "name": "我的", "color": "#63adff"},
+            {"role": "agent:codex", "name": "Codex", "color": "#c29bf2"},
+            {"role": "agent:trae", "name": "Trae", "color": "#4dd4ba"},
+            {"role": "other", "name": "其他", "color": "#96b0b0"},
+            {"role": "unknown", "name": "待归类", "color": "#a0a0a0"},
+        ])
         commits = history["commits"]
         self.assertEqual([item["subject"] for item in commits], ["trae change", "codex change", "base"])
         self.assertEqual([item["role"] for item in commits], ["agent:trae", "agent:codex", "mine"])
         self.assertEqual([item["roleName"] for item in commits], ["Trae", "Codex", "我的"])
         self.assertEqual([item["color"] for item in commits], ["#4dd4ba", "#c29bf2", "#63adff"])
         self.assertTrue(all(not item["unmarked"] for item in commits))
+        self.assertTrue(all(not item["overridden"] for item in commits))
         self.assertTrue(all(item["lane"] >= 0 for item in commits))
         self.assertTrue(all(isinstance(item["edges"], list) for item in commits))
         self.assertGreaterEqual(history["graphWidth"], 1)
@@ -303,7 +313,7 @@ class SidecarServiceTests(SidecarFixture):
         context_response = self.request(service, "commit_context", paths=[])
         self.assertTrue(context_response["ok"], context_response)
         context = context_response["result"]
-        self.assertEqual(context["schemaVersion"], 3)
+        self.assertEqual(context["schemaVersion"], 4)
         self.assertEqual(context["head"]["branch"], "main")
         base = context["head"]["oid"]
         self.assertEqual(context["operation"], "")
@@ -467,3 +477,332 @@ class SidecarServiceTests(SidecarFixture):
         self.assertFalse(stale_head["ok"])
         self.assertIn("当前分支或提交已变化", stale_head["error"])
         self.assertEqual(self.git("log", "-1", "--format=%s"), "external commit")
+
+    def head(self, service):
+        history = self.request(service, "history", limit=1)["result"]
+        return {"branch": history["branch"], "oid": history["head"]}
+
+    def test_branch_create_from_commit_without_and_with_switch(self):
+        base = self.git("rev-parse", "HEAD")
+        self.write("driver.c", "second")
+        second = self.commit("second")
+        self.write("driver.c", "third")
+        third = self.commit("third")
+
+        service = self.service()
+        self.assertTrue(self.request(service, "open", path=str(self.root))["ok"])
+        expected = self.head(service)
+
+        created = self.request(
+            service, "branch_create", name="feature/from-base", startOid=base, switch=False, expectedHead=expected,
+        )
+        self.assertTrue(created["ok"], created)
+        self.assertEqual(created["result"]["switched"], False)
+        self.assertEqual(created["result"]["head"], {"branch": "main", "oid": third})
+        self.assertEqual(self.git("rev-parse", "feature/from-base"), base)
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "main")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+        switched = self.request(
+            service, "branch_create", name="feature/from-second", startOid=second, switch=True, expectedHead=expected,
+        )
+        self.assertTrue(switched["ok"], switched)
+        self.assertEqual(switched["result"]["head"], {"branch": "feature/from-second", "oid": second})
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "feature/from-second")
+        self.assertEqual(self.git("rev-parse", "HEAD"), second)
+        self.assertEqual((self.root / "driver.c").read_text(encoding="utf-8"), "second\n")
+
+        history = self.request(service, "history", limit=10)["result"]
+        branches = {item["name"]: item for item in history["localBranches"]}
+        self.assertEqual(branches["main"], {"name": "main", "oid": third, "current": False})
+        self.assertEqual(branches["feature/from-base"], {"name": "feature/from-base", "oid": base, "current": False})
+        self.assertEqual(branches["feature/from-second"], {"name": "feature/from-second", "oid": second, "current": True})
+
+        stale = self.request(
+            service, "branch_create", name="feature/stale", startOid=base, switch=False, expectedHead=expected,
+        )
+        self.assertFalse(stale["ok"])
+        self.assertIn("当前分支或提交已变化", stale["error"])
+        self.assertNotIn("feature/stale", self.git("branch", "--format=%(refname:short)").splitlines())
+
+        missing = self.request(
+            service, "branch_create", name="feature/missing", startOid="0" * 40, switch=False,
+            expectedHead={"branch": "feature/from-second", "oid": second},
+        )
+        self.assertFalse(missing["ok"])
+        self.assertIn("找不到指定的提交", missing["error"])
+        invalid = self.request(
+            service, "branch_create", name="-bad", startOid=base, switch=False,
+            expectedHead={"branch": "feature/from-second", "oid": second},
+        )
+        self.assertFalse(invalid["ok"])
+
+    def test_branch_switch_guards_and_occupied_worktree(self):
+        base = self.git("rev-parse", "HEAD")
+        self.write("driver.c", "second")
+        second = self.commit("second")
+        service = self.service()
+        self.assertTrue(self.request(service, "open", path=str(self.root))["ok"])
+        self.assertTrue(self.request(
+            service, "branch_create", name="feature/past", startOid=base, switch=False,
+            expectedHead={"branch": "main", "oid": second},
+        )["ok"])
+
+        current = self.request(
+            service, "branch_switch", name="main", expectedHead={"branch": "main", "oid": second},
+        )
+        self.assertFalse(current["ok"])
+        self.assertIn("当前已经位于分支 main", current["error"])
+
+        switched = self.request(
+            service, "branch_switch", name="feature/past", expectedHead={"branch": "main", "oid": second},
+        )
+        self.assertTrue(switched["ok"], switched)
+        self.assertEqual(switched["result"]["head"], {"branch": "feature/past", "oid": base})
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "feature/past")
+        self.assertEqual((self.root / "driver.c").read_text(encoding="utf-8"), "base\n")
+
+        stale = self.request(
+            service, "branch_switch", name="main", expectedHead={"branch": "main", "oid": second},
+        )
+        self.assertFalse(stale["ok"])
+        self.assertIn("当前分支或提交已变化", stale["error"])
+
+        self.write("driver.c", "dirty")
+        dirty = self.request(
+            service, "branch_switch", name="main", expectedHead={"branch": "feature/past", "oid": base},
+        )
+        self.assertFalse(dirty["ok"])
+        self.assertIn("无法切换到 main", dirty["error"])
+        self.assertIn("driver.c", self.git("status", "--porcelain"))
+        self.git("checkout", "--", "driver.c")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+        back_main = self.request(
+            service, "branch_switch", name="main", expectedHead={"branch": "feature/past", "oid": base},
+        )
+        self.assertTrue(back_main["ok"], back_main)
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "main")
+        linked = self.workspace / "task-past"
+        self.git("worktree", "add", str(linked), "feature/past")
+        occupied = self.request(
+            service, "branch_switch", name="feature/past", expectedHead={"branch": "main", "oid": second},
+        )
+        self.assertFalse(occupied["ok"])
+        self.assertIn("其他 worktree", occupied["error"])
+
+    def test_branch_merge_delete_and_safety_checks(self):
+        self.git("switch", "-c", "feature/work")
+        self.write("driver.c", "feature work")
+        feature_oid = self.commit("feature work")
+        self.git("switch", "main")
+        self.write("notes.txt", "main update")
+        main_oid = self.commit("main update")
+
+        service = self.service()
+        self.assertTrue(self.request(service, "open", path=str(self.root))["ok"])
+
+        merge_current = self.request(
+            service, "branch_merge", name="main", expectedHead={"branch": "main", "oid": main_oid},
+        )
+        self.assertFalse(merge_current["ok"])
+        self.assertIn("另一个本地分支", merge_current["error"])
+
+        merged = self.request(
+            service, "branch_merge", name="feature/work", expectedHead={"branch": "main", "oid": main_oid},
+        )
+        self.assertTrue(merged["ok"], merged)
+        merged_oid = merged["result"]["head"]["oid"]
+        self.assertEqual(merged["result"]["head"]["branch"], "main")
+        self.assertNotEqual(merged_oid, main_oid)
+        self.assertEqual(self.git("rev-list", "--parents", "-n", "1", "HEAD").split()[1:], [main_oid, feature_oid])
+        self.assertEqual((self.root / "driver.c").read_text(encoding="utf-8"), "feature work\n")
+
+        self.write("driver.c", "dirty")
+        dirty_merge = self.request(
+            service, "branch_merge", name="feature/work", expectedHead={"branch": "main", "oid": merged_oid},
+        )
+        self.assertFalse(dirty_merge["ok"])
+        self.assertIn("未提交改动", dirty_merge["error"])
+        self.git("checkout", "--", "driver.c")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+        deleted = self.request(
+            service, "branch_delete", name="feature/work", expectedHead={"branch": "main", "oid": merged_oid},
+        )
+        self.assertTrue(deleted["ok"], deleted)
+        self.assertNotIn("feature/work", self.git("branch", "--format=%(refname:short)").splitlines())
+        current = self.request(
+            service, "branch_delete", name="main", expectedHead={"branch": "main", "oid": merged_oid},
+        )
+        self.assertFalse(current["ok"])
+        self.assertIn("不能删除当前分支", current["error"])
+
+        self.git("switch", "-c", "feature/unmerged")
+        self.write("driver.c", "unmerged work")
+        self.commit("unmerged work")
+        self.git("switch", "main")
+        unmerged = self.request(
+            service, "branch_delete", name="feature/unmerged", expectedHead={"branch": "main", "oid": merged_oid},
+        )
+        self.assertFalse(unmerged["ok"])
+        self.assertIn("尚未合并", unmerged["error"])
+        self.assertIn("feature/unmerged", self.git("branch", "--format=%(refname:short)").splitlines())
+
+        self.git("worktree", "add", str(self.workspace / "task-unmerged"), "feature/unmerged")
+        occupied = self.request(
+            service, "branch_delete", name="feature/unmerged", expectedHead={"branch": "main", "oid": merged_oid},
+        )
+        self.assertFalse(occupied["ok"])
+        self.assertIn("worktree", occupied["error"])
+        self.assertEqual(self.git("rev-parse", "main"), merged_oid)
+
+        self.git("switch", "-c", "feature/conflict", "main~1")
+        self.write("driver.c", "conflict branch")
+        self.commit("conflict branch")
+        self.git("switch", "main")
+        self.write("driver.c", "conflict main")
+        conflict_main = self.commit("conflict main")
+        conflict = self.request(
+            service, "branch_merge", name="feature/conflict", expectedHead={"branch": "main", "oid": conflict_main},
+        )
+        self.assertFalse(conflict["ok"])
+        self.assertIn("合并遇到冲突", conflict["error"])
+        context = self.request(service, "commit_context", paths=[])["result"]
+        self.assertTrue(context["operation"])
+
+    def test_restore_plan_apply_and_guards(self):
+        base = self.git("rev-parse", "HEAD")
+        self.write("driver.c", "changed")
+        target = self.commit("changed")
+        service = self.service()
+        self.assertTrue(self.request(service, "open", path=str(self.root))["ok"])
+        expected = {"branch": "main", "oid": target}
+
+        plan = self.request(service, "restore_plan", oid=base, expectedHead=expected)
+        self.assertTrue(plan["ok"], plan)
+        self.assertEqual(plan["result"]["target"], {"oid": base, "subject": "base"})
+        self.assertEqual(plan["result"]["head"], expected)
+        self.assertEqual(plan["result"]["files"], [{"path": "driver.c", "status": "M", "statusName": "修改"}])
+
+        self.write("driver.c", "dirty")
+        blocked = self.request(service, "restore_plan", oid=base, expectedHead=expected)
+        self.assertFalse(blocked["ok"])
+        self.assertIn("未提交的改动", blocked["error"])
+        self.git("checkout", "--", "driver.c")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+        restored = self.request(service, "restore_commit", oid=base, expectedHead=expected)
+        self.assertTrue(restored["ok"], restored)
+        result = restored["result"]
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["head"]["branch"], "main")
+        new_head = result["head"]["oid"]
+        self.assertNotEqual(new_head, target)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), f"恢复到 {base}")
+        self.assertEqual(self.git("log", "-1", "--format=%B"), f"恢复到 {base}")
+        self.assertEqual((self.root / "driver.c").read_text(encoding="utf-8"), "base\n")
+        self.assertEqual(self.git("rev-list", "--count", "HEAD"), "3")
+        self.assertEqual(self.git("rev-parse", "HEAD^"), target)
+
+        noop_plan = self.request(service, "restore_plan", oid=new_head, expectedHead=result["head"])
+        self.assertTrue(noop_plan["ok"], noop_plan)
+        self.assertEqual(noop_plan["result"]["files"], [])
+        noop = self.request(service, "restore_commit", oid=new_head, expectedHead=result["head"])
+        self.assertTrue(noop["ok"], noop)
+        self.assertFalse(noop["result"]["changed"])
+        self.assertEqual(self.git("rev-parse", "HEAD"), new_head)
+
+        stale = self.request(service, "restore_commit", oid=base, expectedHead=expected)
+        self.assertFalse(stale["ok"])
+        self.assertIn("当前分支或提交已变化", stale["error"])
+
+    def test_classify_unmarked_commit_saves_override_without_git_changes(self):
+        self.write("driver.c", "other edit")
+        self.git("add", "-A")
+        self.git("-c", "user.email=other@example.test", "commit", "-m", "unmarked change")
+        oid = self.git("rev-parse", "HEAD")
+        count = self.git("rev-list", "--count", "HEAD")
+
+        current = {"profile": self.profile()}
+        service = SidecarService(
+            profile_loader=lambda: current["profile"],
+            profile_saver=lambda updated: current.__setitem__("profile", updated),
+        )
+        self.assertTrue(self.request(service, "open", path=str(self.root))["ok"])
+        history = self.request(service, "history", limit=10)["result"]
+        item = next(entry for entry in history["commits"] if entry["oid"] == oid)
+        self.assertTrue(item["unmarked"])
+        self.assertFalse(item["overridden"])
+        self.assertEqual(item["role"], "other")
+
+        classified = self.request(service, "classify_commit", oid=oid, role="agent:codex")
+        self.assertTrue(classified["ok"], classified)
+        result = classified["result"]
+        self.assertEqual(result["role"], "agent:codex")
+        self.assertEqual(result["roleName"], "Codex")
+        self.assertEqual(result["color"], "#c29bf2")
+        self.assertFalse(result["unmarked"])
+        self.assertTrue(result["overridden"])
+        self.assertEqual(current["profile"].overrides, {oid: "agent:codex"})
+        self.assertEqual(self.git("rev-parse", "HEAD"), oid)
+        self.assertEqual(self.git("rev-list", "--count", "HEAD"), count)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "unmarked change")
+
+        updated = self.request(service, "history", limit=10)["result"]
+        item = next(entry for entry in updated["commits"] if entry["oid"] == oid)
+        self.assertEqual(item["role"], "agent:codex")
+        self.assertEqual(item["roleName"], "Codex")
+        self.assertTrue(item["overridden"])
+        self.assertFalse(item["unmarked"])
+        codex = next(entry for entry in updated["legend"] if entry["role"] == "agent:codex")
+        self.assertEqual(codex["count"], 1)
+
+        unknown_role = self.request(service, "classify_commit", oid=oid, role="agent:ghost")
+        self.assertFalse(unknown_role["ok"])
+        self.assertIn("未知归类", unknown_role["error"])
+        missing_oid = self.request(service, "classify_commit", oid="0" * 40, role="mine")
+        self.assertFalse(missing_oid["ok"])
+        self.assertIn("找不到指定的提交", missing_oid["error"])
+        bad_role = self.request(service, "classify_commit", oid=oid, role=1)
+        self.assertFalse(bad_role["ok"])
+
+        cleared = self.request(service, "classify_commit", oid=oid, role="")
+        self.assertTrue(cleared["ok"], cleared)
+        self.assertFalse(cleared["result"]["overridden"])
+        self.assertTrue(cleared["result"]["unmarked"])
+        self.assertEqual(current["profile"].overrides, {})
+
+    def test_classify_persists_in_desktop_project_settings_only(self):
+        from PySide6.QtCore import QSettings
+        from git_workbench.collaboration import Collaborators as Profile
+        from git_workbench.recent_projects import RecentProjects
+
+        self.write("driver.c", "other edit")
+        self.git("add", "-A")
+        self.git("-c", "user.email=other@example.test", "commit", "-m", "unmarked change")
+        oid = self.git("rev-parse", "HEAD")
+        settings_path = self.workspace / "settings.ini"
+        with patch.dict(os.environ, {"GIT_WORKBENCH_SETTINGS": str(settings_path)}):
+            settings = QSettings(str(settings_path), QSettings.Format.IniFormat)
+            self.assertTrue(RecentProjects(settings).remember_collaborators(self.root, self.profile()))
+            service = SidecarService()
+            self.assertTrue(self.request(service, "open", path=str(self.root))["ok"])
+            classified = self.request(service, "classify_commit", oid=oid, role="agent:trae")
+            self.assertTrue(classified["ok"], classified)
+            self.assertEqual(classified["result"]["roleName"], "Trae")
+
+            reopened_settings = QSettings(str(settings_path), QSettings.Format.IniFormat)
+            reopened = RecentProjects(reopened_settings).collaborators_for(self.root)
+            self.assertEqual(reopened.overrides, {oid: "agent:trae"})
+            raw_shared = reopened_settings.value("collaborators/profile", "", type=str)
+            self.assertEqual(Profile.decode(raw_shared).overrides, {})
+            history = self.request(service, "history", limit=5)["result"]
+            item = next(entry for entry in history["commits"] if entry["oid"] == oid)
+            self.assertEqual(item["role"], "agent:trae")
+            self.assertTrue(item["overridden"])
+            cleared = self.request(service, "classify_commit", oid=oid, role="")
+            self.assertTrue(cleared["ok"], cleared)
+            after = RecentProjects(QSettings(str(settings_path), QSettings.Format.IniFormat)).collaborators_for(self.root)
+            self.assertEqual(after.overrides, {})

@@ -2,7 +2,7 @@
   "name": "git-workbench",
   "displayName": "Git 工作台",
   "description": "在 Trae / VS Code 中查看 Git 工作台的多工作树任务、提交图和提交对比，并可按身份提交或打开桌面客户端。",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "local",
   "private": true,
   "license": "MIT",

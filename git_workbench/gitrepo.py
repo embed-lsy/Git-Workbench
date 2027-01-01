@@ -936,9 +936,14 @@ class Repository:
         return self._git("commit", "-m", message.strip(), write=True,
                          purpose="无法提交已暂存的文件。")
 
-    def create_branch(self, name: str, switch: bool, expected: Head) -> GitResult:
+    def create_branch(self, name: str, switch: bool, expected: Head, start_oid: str = "") -> GitResult:
         self._normal(expected)
-        if not expected.oid:
+        if start_oid and not _OID.fullmatch(start_oid):
+            raise GitFailure("请选择历史中的有效提交。")
+        if start_oid:
+            self._git("rev-parse", "--verify", f"{start_oid}^{{commit}}", purpose="找不到指定的提交。")
+        start = start_oid or expected.oid
+        if not start:
             raise GitFailure("请先创建仓库的第一次提交。")
         if not name or name.startswith("-"):
             raise GitFailure("请输入有效的分支名。")
@@ -947,10 +952,10 @@ class Repository:
             raise GitFailure("请输入分支名称。")
         if switch:
             return self._git(
-                "switch", "--no-track", "--no-overwrite-ignore", "--no-recurse-submodules", "-c", name, expected.oid,
+                "switch", "--no-track", "--no-overwrite-ignore", "--no-recurse-submodules", "-c", name, start,
                 write=True, purpose=f"无法创建并切换到 {name}。",
             )
-        return self._git("branch", "--no-track", "--", name, expected.oid,
+        return self._git("branch", "--no-track", "--", name, start,
                          write=True, purpose=f"无法创建分支 {name}。")
 
     def switch_branch(self, branch: Branch, expected: Head) -> GitResult:
