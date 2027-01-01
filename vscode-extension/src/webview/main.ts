@@ -1,5 +1,17 @@
 import "./style.css";
-import type { HostToWebviewMessage, TaskItem, TaskPanelState, WebviewToHostMessage } from "../protocol";
+import type {
+  ChangeItem,
+  CommitContextState,
+  CommitFile,
+  CommitFilesState,
+  CommitIdentity,
+  HistoryCommit,
+  HistoryState,
+  HostToWebviewMessage,
+  TaskItem,
+  TaskPanelState,
+  WebviewToHostMessage,
+} from "../protocol";
 
 declare function acquireVsCodeApi(): {
   postMessage(message: WebviewToHostMessage): void;
@@ -8,9 +20,58 @@ declare function acquireVsCodeApi(): {
 const vscode = acquireVsCodeApi();
 const app = document.getElementById("app") as HTMLElement;
 
+type Tab = "tasks" | "commit";
+
+interface FocusInfo {
+  key: string;
+  start?: number;
+  end?: number;
+}
+
+interface CommitFileEntry {
+  loading: boolean;
+  files: CommitFilesState | null;
+  error: string;
+}
+
+const HISTORY_PAGE = 60;
+const HISTORY_MAX = 200;
+
 let panel: TaskPanelState | null = null;
 let error: string | null = null;
-let busy = false;
+let notice: string | null = null;
+let tasksBusy = false;
+let activeTab: Tab = "tasks";
+let lastRoot: string | null = null;
+let lastMainHead: string | null = null;
+let resetScroll = false;
+let noticeTimer: number | undefined;
+
+let history: HistoryState | null = null;
+let historyError: string | null = null;
+let historyLoading = false;
+let historyLimit = HISTORY_PAGE;
+let expandedOid: string | null = null;
+const filesCache = new Map<string, CommitFileEntry>();
+
+let commitContext: CommitContextState | null = null;
+let contextError: string | null = null;
+let contextLoading = false;
+let attributionReady = false;
+let pendingContextKey = "";
+let lastForcedId: string | null = null;
+let selectedPaths = new Set<string>();
+let commitMessage = "";
+let commitBusy = false;
+let desktopBusy = false;
+let dialogOpen = false;
+let dialogKind: "me" | "agent" | null = null;
+let dialogAgentId: string | null = null;
+
+interface MessageTrailers {
+  assisted: string[];
+  legacy: string[];
+}
 
 function send(message: WebviewToHostMessage): void {
   vscode.postMessage(message);
@@ -44,6 +105,14 @@ function basename(value: string): string {
   return parts[parts.length - 1] ?? value;
 }
 
+function sameId(left: string, right: string): boolean {
+  return left.toLowerCase() === right.toLowerCase();
+}
+
+function pathsKey(list: string[]): string {
+  return JSON.stringify([...new Set(list)].sort());
+}
+
 function taskLabel(task: TaskItem): string {
   if (task.isMain) {
     return "主工作区";
@@ -58,6 +127,370 @@ function pendingText(task: TaskItem): string {
   return task.pending.map((item) => `${item.agentId} ${item.count}`).join("、");
 }
 
+function captureFocus(): FocusInfo | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) {
+    return null;
+  }
+  const key = active.dataset.focusKey;
+  if (!key) {
+    return null;
+  }
+  if (active instanceof HTMLTextAreaElement) {
+    return { key, start: active.selectionStart ?? undefined, end: active.selectionEnd ?? undefined };
+  }
+  return { key };
+}
+
+function restoreFocus(info: FocusInfo | null): boolean {
+  if (!info) {
+    return false;
+  }
+  let target: HTMLElement | undefined;
+  app.querySelectorAll<HTMLElement>("[data-focus-key]").forEach((node) => {
+    if (!target && node.dataset.focusKey === info.key) {
+      target = node;
+    }
+  });
+  if (!target) {
+    return false;
+  }
+  target.focus({ preventScroll: true });
+  if (target instanceof HTMLTextAreaElement && info.start !== undefined && info.end !== undefined) {
+    try {
+      target.setSelectionRange(info.start, info.end);
+    } catch {
+      // Ignore ranges rejected by the browser.
+    }
+  }
+  return true;
+}
+
+function setNotice(message: string): void {
+  notice = message;
+  if (noticeTimer !== undefined) {
+    window.clearTimeout(noticeTimer);
+  }
+  noticeTimer = window.setTimeout(() => {
+    notice = null;
+    noticeTimer = undefined;
+    render();
+  }, 4500);
+}
+
+function resetCommitState(): void {
+  history = null;
+  historyError = null;
+  historyLoading = false;
+  historyLimit = HISTORY_PAGE;
+  expandedOid = null;
+  filesCache.clear();
+  commitContext = null;
+  contextError = null;
+  contextLoading = false;
+  attributionReady = false;
+  pendingContextKey = "";
+  lastForcedId = null;
+  selectedPaths = new Set<string>();
+  commitMessage = "";
+  commitBusy = false;
+  dialogOpen = false;
+  dialogKind = null;
+  dialogAgentId = null;
+  lastMainHead = null;
+}
+
+function selectedPathList(): string[] {
+  if (commitContext) {
+    return commitContext.changes.map((change) => change.path).filter((path) => selectedPaths.has(path));
+  }
+  return [...selectedPaths];
+}
+
+function requestContext(): void {
+  const paths = selectedPathList();
+  pendingContextKey = pathsKey(paths);
+  contextLoading = true;
+  contextError = null;
+  attributionReady = false;
+  send({ type: "loadCommitContext", paths });
+}
+
+function requestHistory(): void {
+  historyLoading = true;
+  historyError = null;
+  send({ type: "loadHistory", limit: historyLimit });
+}
+
+function parseTrailers(message: string): MessageTrailers {
+  const assisted: string[] = [];
+  const legacy: string[] = [];
+  const seenAssisted = new Set<string>();
+  const seenLegacy = new Set<string>();
+  for (const rawLine of message.split(/\r?\n/)) {
+    const line = rawLine.replace(/\s+$/, "");
+    const assistedMatch = /^Assisted-by:\s*([^\r\n]+?)\s*$/i.exec(line);
+    if (assistedMatch) {
+      const raw = assistedMatch[1].trim();
+      const name = raw.split(":")[0].trim();
+      const key = name.toLowerCase();
+      if (name && !seenAssisted.has(key)) {
+        seenAssisted.add(key);
+        assisted.push(name);
+      }
+    }
+    const legacyMatch = /^Agent:\s*([^\r\n]+?)\s*$/i.exec(line);
+    if (legacyMatch) {
+      const value = legacyMatch[1].trim();
+      const key = value.toLowerCase();
+      if (value && !seenLegacy.has(key)) {
+        seenLegacy.add(key);
+        legacy.push(value);
+      }
+    }
+  }
+  return { assisted, legacy };
+}
+
+function dialogMessageConflict(
+  kind: "me" | "agent",
+  agentId: string | null,
+  ctx: CommitContextState,
+): boolean {
+  const trailers = parseTrailers(commitMessage);
+  if (kind === "me") {
+    return trailers.assisted.length > 0 || trailers.legacy.length > 0;
+  }
+  const agent = ctx.identities.agents.find((item) => agentId !== null && sameId(item.id, agentId));
+  if (!agent) {
+    return false;
+  }
+  if (trailers.assisted.length > 0) {
+    const allowed = agent.name.trim().toLowerCase();
+    return !trailers.assisted.every((name) => name.trim().toLowerCase() === allowed);
+  }
+  if (trailers.legacy.length > 0) {
+    const allowed = agent.id.trim().toLowerCase();
+    return !trailers.legacy.every((value) => value.trim().toLowerCase() === allowed);
+  }
+  return false;
+}
+
+function applyAttribution(ctx: CommitContextState): void {
+  if (!dialogOpen) {
+    return;
+  }
+  const forced = ctx.attribution.forcedAgent;
+  if (forced) {
+    dialogKind = "agent";
+    dialogAgentId = forced.id;
+    lastForcedId = forced.id;
+    return;
+  }
+  if (lastForcedId) {
+    dialogKind = null;
+    dialogAgentId = ctx.identities.agents.length === 1 ? ctx.identities.agents[0].id : null;
+    lastForcedId = null;
+    return;
+  }
+  if (dialogKind === "agent" && dialogAgentId) {
+    if (!ctx.identities.agents.some((agent) => sameId(agent.id, dialogAgentId ?? ""))) {
+      dialogAgentId = ctx.identities.agents.length === 1 ? ctx.identities.agents[0].id : null;
+    }
+  }
+}
+
+function canOpenCommitDialog(): boolean {
+  if (commitBusy || !attributionReady || !commitContext) {
+    return false;
+  }
+  const ctx = commitContext;
+  if (!ctx.head.branch || ctx.operation || ctx.changes.some((change) => change.conflicted)) {
+    return false;
+  }
+  return selectedPathList().length > 0 && commitMessage.trim().length > 0;
+}
+
+function syncCommitButton(): void {
+  const submit = document.getElementById("commit-submit");
+  if (submit instanceof HTMLButtonElement) {
+    submit.disabled = !canOpenCommitDialog();
+  }
+}
+
+function dialogAgent(ctx: CommitContextState) {
+  if (!dialogAgentId) {
+    return null;
+  }
+  return ctx.identities.agents.find((agent) => sameId(agent.id, dialogAgentId ?? "")) ?? null;
+}
+
+function dialogCanSubmit(): boolean {
+  if (!dialogOpen || commitBusy || !attributionReady || !commitContext) {
+    return false;
+  }
+  const ctx = commitContext;
+  if (ctx.attribution.error) {
+    return false;
+  }
+  if (!ctx.head.branch || ctx.operation || ctx.changes.some((change) => change.conflicted)) {
+    return false;
+  }
+  if (selectedPathList().length === 0 || commitMessage.trim().length === 0) {
+    return false;
+  }
+  const forced = ctx.attribution.forcedAgent;
+  let kind: "me" | "agent";
+  if (forced) {
+    if (dialogKind !== "agent" || !dialogAgentId || !sameId(dialogAgentId, forced.id)) {
+      return false;
+    }
+    kind = "agent";
+  } else if (dialogKind === "me") {
+    kind = "me";
+  } else if (dialogKind === "agent") {
+    if (!dialogAgent(ctx)) {
+      return false;
+    }
+    kind = "agent";
+  } else {
+    return false;
+  }
+  return !dialogMessageConflict(kind, dialogAgentId, ctx);
+}
+
+function dialogDetail(ctx: CommitContextState): { text: string; error: boolean } {
+  const forced = ctx.attribution.forcedAgent;
+  const agent = dialogAgent(ctx);
+  const trailers = parseTrailers(commitMessage);
+  const hasTrailer = trailers.assisted.length > 0 || trailers.legacy.length > 0;
+  const conflict = dialogKind === "agent" && agent !== null
+    && dialogMessageConflict("agent", agent.id, ctx);
+  if (ctx.attribution.error) {
+    return { text: ctx.attribution.error, error: true };
+  }
+  if (forced) {
+    return {
+      text: `已按文件登记或 worktree 归属自动使用「${forced.name}」，提交说明会写入 Assisted-by: ${forced.name}。作者仍是你本人。`,
+      error: false,
+    };
+  }
+  if (dialogKind === "me" && hasTrailer) {
+    return { text: "提交说明已有 Agent 标记，与本人提交冲突。请清除该标记。", error: false };
+  }
+  if (ctx.identities.agents.length === 0) {
+    return { text: "可在「设置 → 协作者」添加 Agent。", error: false };
+  }
+  if (dialogKind === "agent" && agent === null) {
+    return { text: "请选择本次使用的 Agent。", error: false };
+  }
+  if (conflict) {
+    return { text: "提交说明中已经包含其他或冲突的 Agent 标记，请修改后再提交。", error: false };
+  }
+  if (dialogKind === "agent" && agent !== null) {
+    return {
+      text: `提交说明末尾会写入 Assisted-by: ${agent.name}。作者和提交者仍记录你本人的 Git 身份。`,
+      error: false,
+    };
+  }
+  if (dialogKind === "me") {
+    return { text: "提交作者和提交者都记录你本人的 Git 身份。", error: false };
+  }
+  return { text: "请选择这次提交的归属：本人，或一个 Agent。", error: false };
+}
+
+function openCommitDialog(): void {
+  if (!canOpenCommitDialog() || !commitContext) {
+    return;
+  }
+  const ctx = commitContext;
+  const forced = ctx.attribution.forcedAgent;
+  dialogOpen = true;
+  if (forced) {
+    dialogKind = "agent";
+    dialogAgentId = forced.id;
+    lastForcedId = forced.id;
+  } else {
+    dialogKind = null;
+    dialogAgentId = ctx.identities.agents.length === 1 ? ctx.identities.agents[0].id : null;
+    lastForcedId = null;
+  }
+  render();
+}
+
+function closeCommitDialog(): void {
+  if (commitBusy) {
+    return;
+  }
+  dialogOpen = false;
+  dialogKind = null;
+  dialogAgentId = null;
+  lastForcedId = null;
+}
+
+function submitCommit(): void {
+  if (!dialogCanSubmit() || !commitContext) {
+    return;
+  }
+  const ctx = commitContext;
+  const forced = ctx.attribution.forcedAgent;
+  const paths = selectedPathList();
+  const expectedHead = ctx.head;
+  const message = commitMessage.trim();
+  let chosen: CommitIdentity;
+  if (forced) {
+    chosen = { kind: "agent", id: forced.id };
+  } else if (dialogKind === "me") {
+    chosen = { kind: "me" };
+  } else {
+    chosen = { kind: "agent", id: dialogAgentId ?? "" };
+  }
+  dialogOpen = false;
+  dialogKind = null;
+  dialogAgentId = null;
+  lastForcedId = null;
+  commitBusy = true;
+  render();
+  send({ type: "commit", paths, message, identity: chosen, expectedHead });
+}
+
+function toggleCommit(oid: string): void {
+  if (expandedOid === oid) {
+    expandedOid = null;
+    render();
+    return;
+  }
+  expandedOid = oid;
+  ensureFiles(oid);
+  render();
+}
+
+function ensureFiles(oid: string, force = false): void {
+  const existing = filesCache.get(oid);
+  if (!force && existing && (existing.loading || existing.files || existing.error)) {
+    return;
+  }
+  filesCache.set(oid, { loading: true, files: existing?.files ?? null, error: "" });
+  send({ type: "loadCommitFiles", oid });
+}
+
+function switchTab(tab: Tab): void {
+  if (activeTab === tab) {
+    return;
+  }
+  activeTab = tab;
+  resetScroll = true;
+  if (tab === "commit") {
+    if (!history && !historyLoading) {
+      requestHistory();
+    }
+    if (!commitContext && !contextLoading) {
+      requestContext();
+    }
+  }
+  render();
+}
+
 function renderHeader(): HTMLElement {
   const header = el("header", "header");
   const title = el("div", "title-group");
@@ -69,10 +502,42 @@ function renderHeader(): HTMLElement {
   }
   title.append(el("div", "subtitle", subtitle));
   header.append(title);
-  header.append(button(busy ? "刷新中…" : "刷新", "btn ghost", () => {
+
+  const actions = el("div", "header-actions");
+  const refreshing = tasksBusy || (activeTab === "commit" && (historyLoading || contextLoading));
+  actions.append(button(desktopBusy ? "打开中…" : "桌面端", "btn ghost", () => {
+    desktopBusy = true;
+    render();
+    send({ type: "openDesktop" });
+  }, desktopBusy));
+  actions.append(button(refreshing ? "刷新中…" : "刷新", "btn ghost", () => {
     send({ type: "refresh" });
-  }, busy));
+    if (activeTab === "commit") {
+      requestHistory();
+      requestContext();
+      render();
+    }
+  }, tasksBusy));
+  header.append(actions);
   return header;
+}
+
+function renderTabs(): HTMLElement {
+  const nav = el("nav", "tabs");
+  const makeTab = (tab: Tab, label: string, count?: number): HTMLButtonElement => {
+    const tabButton = el("button", `tab${activeTab === tab ? " active" : ""}`);
+    tabButton.type = "button";
+    tabButton.setAttribute("role", "tab");
+    tabButton.setAttribute("aria-selected", activeTab === tab ? "true" : "false");
+    tabButton.append(el("span", "tab-label", label));
+    if (count !== undefined) {
+      tabButton.append(el("span", "tab-count", String(count)));
+    }
+    tabButton.addEventListener("click", () => switchTab(tab));
+    return tabButton;
+  };
+  nav.append(makeTab("tasks", "任务", panel?.tasks.length), makeTab("commit", "提交"));
+  return nav;
 }
 
 function renderError(): HTMLElement | null {
@@ -81,6 +546,15 @@ function renderError(): HTMLElement | null {
   }
   const banner = el("div", "banner error");
   banner.append(el("div", "banner-text", error));
+  return banner;
+}
+
+function renderNotice(): HTMLElement | null {
+  if (!notice) {
+    return null;
+  }
+  const banner = el("div", "banner notice");
+  banner.append(el("div", "banner-text", notice));
   return banner;
 }
 
@@ -174,13 +648,17 @@ function renderTask(task: TaskItem): HTMLElement {
     const actions = el("div", "task-actions");
     actions.append(button("打开工作树", "btn ghost", () => {
       send({ type: "openWorktree", taskPath: task.path });
-    }, task.missing || busy));
+    }, task.missing || busyTasksOnly()));
     card.append(actions);
   }
   return card;
 }
 
-function renderBody(): HTMLElement {
+function busyTasksOnly(): boolean {
+  return tasksBusy;
+}
+
+function renderTaskBody(): HTMLElement {
   const container = el("div", "body");
   if (!panel) {
     if (!error) {
@@ -198,26 +676,511 @@ function renderBody(): HTMLElement {
   const list = el("div", "tasks");
   panel.tasks.forEach((task) => list.append(renderTask(task)));
   container.append(list);
-  container.append(el("div", "hint", "单仓库 Git 操作请使用内置源代码管理；这里只汇总多工作树任务和跨任务路径重叠。"));
+  container.append(el("div", "hint", "单仓库日常操作请使用「提交」页；这里汇总多工作树任务和跨任务路径重叠。"));
   return container;
 }
 
+function renderChange(change: ChangeItem): HTMLElement {
+  const label = el("label", `change-item${change.conflicted ? " conflicted" : ""}`);
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.checked = selectedPaths.has(change.path);
+  input.disabled = commitBusy;
+  input.dataset.focusKey = `file:${change.path}`;
+  input.addEventListener("change", () => {
+    if (input.checked) {
+      selectedPaths.add(change.path);
+    } else {
+      selectedPaths.delete(change.path);
+    }
+    requestContext();
+    render();
+  });
+  const body = el("span", "change-body");
+  const pathLine = el("span", "change-path", change.path);
+  body.append(pathLine);
+  if (change.original && change.original !== change.path) {
+    body.append(el("span", "change-original", `原：${change.original}`));
+  }
+  body.append(el("span", `change-meta${change.conflicted ? " danger" : ""}`, change.status));
+  label.append(input, body);
+  return label;
+}
+
+function renderCommitForm(): HTMLElement {
+  const section = el("section", "panel-section commit-section");
+  if (contextError) {
+    const header = el("div", "section-header");
+    header.append(el("span", "section-title", "提交更改"));
+    if (contextLoading) {
+      header.append(el("span", "mini-loading", "检查中…"));
+    }
+    section.append(header);
+    section.append(el("div", "note error-note", contextError));
+    section.append(button("重试", "btn ghost small", () => {
+      requestContext();
+      render();
+    }));
+    return section;
+  }
+  if (!commitContext) {
+    const header = el("div", "section-header");
+    header.append(el("span", "section-title", "提交更改"));
+    header.append(el("span", "mini-loading", "读取中…"));
+    section.append(header);
+    section.append(el("div", "hint-inline", "正在读取工作区与身份配置…"));
+    return section;
+  }
+
+  const ctx = commitContext;
+  if (ctx.operation) {
+    section.append(el("div", "note warn-note", `当前处于 ${ctx.operation} 操作中。`));
+  }
+
+  const messageLabel = el("label", "field-label", "提交说明");
+  messageLabel.htmlFor = "commit-message";
+  section.append(messageLabel);
+  const textarea = el("textarea", "commit-message") as HTMLTextAreaElement;
+  textarea.id = "commit-message";
+  textarea.rows = 3;
+  textarea.placeholder = "简要说明本次改动";
+  textarea.value = commitMessage;
+  textarea.readOnly = commitBusy;
+  textarea.dataset.focusKey = "commit-message";
+  textarea.addEventListener("input", () => {
+    commitMessage = textarea.value;
+    syncCommitButton();
+  });
+  section.append(textarea);
+
+  const actions = el("div", "commit-actions");
+  const selectedCount = selectedPathList().length;
+  const label = commitBusy ? "提交中…" : selectedCount > 0 ? `提交 ${selectedCount} 项…` : "提交…";
+  const submit = button(label, "btn primary", () => openCommitDialog(), !canOpenCommitDialog());
+  submit.id = "commit-submit";
+  actions.append(submit);
+  section.append(actions);
+
+  if (attributionReady && ctx.attribution.error) {
+    section.append(el("div", "note error-note", ctx.attribution.error));
+  }
+  const pending = ctx.attribution.pending;
+  if (pending.length > 0) {
+    const summary = pending.map((item) => `${item.agentId} ${item.count}`).join("、");
+    const node = el("div", "note", `主工作区待提交登记：${summary}`);
+    node.title = "主工作区中已登记给 Agent、尚未提交的文件数";
+    section.append(node);
+  }
+
+  const header = el("div", "section-header");
+  header.append(el("span", "section-title", "提交更改"));
+  header.append(el("span", "count", String(ctx.changes.length)));
+  if (contextLoading) {
+    header.append(el("span", "mini-loading", "检查中…"));
+  }
+  const totalChanges = ctx.changes.length;
+  const allSelected = totalChanges > 0
+    && ctx.changes.every((change) => selectedPaths.has(change.path));
+  const selectAll = button(
+    allSelected ? "取消全选" : "全选",
+    "btn ghost small section-action",
+    () => {
+      if (allSelected) {
+        selectedPaths = new Set<string>();
+      } else {
+        selectedPaths = new Set(ctx.changes.map((change) => change.path));
+      }
+      requestContext();
+      render();
+    },
+    commitBusy || totalChanges === 0,
+  );
+  selectAll.dataset.focusKey = "select-all";
+  header.append(selectAll);
+  section.append(header);
+
+  if (ctx.changes.length === 0) {
+    section.append(el("div", "hint-inline", "工作区没有可提交的更改。"));
+    return section;
+  }
+
+  const changes = el("div", "changes-list");
+  changes.dataset.scrollKey = "changes";
+  ctx.changes.forEach((change) => changes.append(renderChange(change)));
+  section.append(changes);
+  return section;
+}
+
+function renderCommitDialog(): HTMLElement {
+  const ctx = commitContext;
+  const backdrop = el("div", "modal-backdrop");
+  const dialog = el("div", "modal-dialog");
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", "commit-dialog-title");
+  if (!ctx) {
+    return backdrop;
+  }
+  const title = el("div", "modal-title", "确认提交");
+  title.id = "commit-dialog-title";
+  const branch = ctx.head.branch || "分离 HEAD";
+  const meta = el("div", "modal-meta", `${branch} · ${selectedPathList().length} 个文件`);
+  const choices = el("div", "modal-choices");
+  const forced = ctx.attribution.forcedAgent;
+  const locked = Boolean(forced);
+  const groupName = "commit-dialog-identity";
+
+  const addChoice = (kind: "me" | "agent", text: string, color: string): HTMLLabelElement => {
+    const label = el("label", `modal-choice${locked ? " disabled" : ""}`);
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = groupName;
+    input.value = kind;
+    input.checked = dialogKind === kind;
+    input.disabled = commitBusy || locked;
+    input.dataset.focusKey = `dialog-identity:${kind}`;
+    if (kind === "me" && dialogKind === null && !locked) {
+      input.dataset.dialogAutofocus = "";
+    }
+    input.addEventListener("change", () => {
+      if (!input.checked) {
+        return;
+      }
+      dialogKind = kind;
+      render();
+    });
+    input.style.setProperty("--choice-color", color);
+    label.append(input, el("span", "identity-name", text));
+    return label;
+  };
+  choices.append(addChoice("me", ctx.identities.mine.name, ctx.identities.mine.color));
+  choices.append(addChoice("agent", "Agent", dialogAgent(ctx)?.color ?? "#a0a0a0"));
+
+  dialog.append(title, meta, choices);
+
+  if (dialogKind === "agent") {
+    const field = el("div", "modal-agent-field");
+    const label = el("label", "field-label", "选择 Agent");
+    label.htmlFor = "commit-dialog-agent";
+    const select = document.createElement("select");
+    select.className = "modal-select";
+    select.id = "commit-dialog-agent";
+    select.disabled = commitBusy || locked;
+    select.dataset.focusKey = "dialog-agent";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "请选择本次使用的 Agent";
+    if (!dialogAgentId) {
+      placeholder.selected = true;
+    }
+    select.append(placeholder);
+    const agents = [...ctx.identities.agents];
+    if (forced && !agents.some((agent) => sameId(agent.id, forced.id))) {
+      agents.push({ id: forced.id, name: forced.name, role: forced.role, color: forced.color || "#a0a0a0" });
+    }
+    agents.forEach((agent) => {
+      const option = document.createElement("option");
+      option.value = agent.id;
+      option.textContent = agent.name;
+      if (dialogAgentId !== null && sameId(dialogAgentId, agent.id)) {
+        option.selected = true;
+      }
+      select.append(option);
+    });
+    select.addEventListener("change", () => {
+      if (!locked) {
+        dialogAgentId = select.value || null;
+      }
+      render();
+    });
+    field.append(label, select);
+    dialog.append(field);
+  }
+
+  const detail = dialogDetail(ctx);
+  const detailNode = el("div", `modal-detail${detail.error ? " error" : ""}`, detail.text);
+  dialog.append(detailNode);
+
+  const actions = el("div", "modal-actions");
+  const cancel = button("取消", "btn ghost", () => {
+    closeCommitDialog();
+    render();
+  }, commitBusy);
+  cancel.dataset.focusKey = "dialog-cancel";
+  if (locked) {
+    cancel.dataset.dialogAutofocus = "";
+  }
+  const confirm = button("确认提交", "btn primary", () => submitCommit(), !dialogCanSubmit());
+  confirm.id = "commit-dialog-confirm";
+  confirm.dataset.focusKey = "dialog-confirm";
+  actions.append(cancel, confirm);
+  dialog.append(actions);
+  backdrop.append(dialog);
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) {
+      closeCommitDialog();
+      render();
+    }
+  });
+  return backdrop;
+}
+
+function graphSvg(commit: HistoryCommit, graphWidth: number): SVGSVGElement {
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const rowHeight = 44;
+  const gutter = 8;
+  const unit = graphWidth > 8 ? 9 : graphWidth > 5 ? 11 : 14;
+  const width = gutter * 2 + Math.max(0, graphWidth - 1) * unit;
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "graph-svg");
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(rowHeight));
+  svg.setAttribute("viewBox", `0 0 ${width} ${rowHeight}`);
+  svg.setAttribute("aria-hidden", "true");
+  for (const edge of commit.edges) {
+    const x1 = gutter + edge.left * unit;
+    const x2 = gutter + edge.right * unit;
+    const y1 = rowHeight * edge.start;
+    const y2 = rowHeight * edge.end;
+    const middle = (y1 + y2) / 2;
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", `M ${x1} ${y1} C ${x1} ${middle} ${x2} ${middle} ${x2} ${y2}`);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", edge.color);
+    path.setAttribute("stroke-width", "1.8");
+    path.setAttribute("stroke-linecap", "round");
+    svg.append(path);
+  }
+  const circle = document.createElementNS(SVG_NS, "circle");
+  circle.setAttribute("cx", String(gutter + commit.lane * unit));
+  circle.setAttribute("cy", String(rowHeight / 2));
+  circle.setAttribute("r", "4");
+  circle.setAttribute("fill", commit.color || commit.laneColor);
+  circle.setAttribute("stroke", "#111a29");
+  circle.setAttribute("stroke-width", "1.4");
+  svg.append(circle);
+  return svg;
+}
+
+function fileClass(status: string): string {
+  const map: Record<string, string> = { A: "add", D: "delete", M: "mod", R: "rename", C: "copy", T: "type" };
+  return map[status.toUpperCase()] ?? "mod";
+}
+
+function renderCommitFiles(commit: HistoryCommit): HTMLElement {
+  const box = el("div", "commit-files");
+  const entry = filesCache.get(commit.oid);
+  if (!entry || entry.loading) {
+    box.append(el("div", "files-hint", "正在读取变更文件…"));
+    return box;
+  }
+  if (entry.error) {
+    box.append(el("div", "note error-note", entry.error));
+    box.append(button("重试", "btn ghost small", () => {
+      ensureFiles(commit.oid, true);
+      render();
+    }));
+    return box;
+  }
+  const files: CommitFile[] = entry.files?.files ?? [];
+  if (files.length === 0) {
+    box.append(el("div", "files-hint", "该提交没有文件变更。"));
+    return box;
+  }
+  files.forEach((file) => {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "file-row";
+    row.title = "在新标签页中并排对比父提交与该提交的版本";
+    row.dataset.focusKey = `commit-file:${commit.oid}:${file.path}`;
+    const status = el("span", `status-badge status-${fileClass(file.status)}`, file.statusName || file.status);
+    const pathLine = el("span", "file-path", file.path);
+    row.append(status, pathLine);
+    if (file.original && file.original !== file.path) {
+      row.append(el("span", "file-original", `原：${file.original}`));
+    }
+    row.addEventListener("click", () => {
+      send({ type: "openCommitDiff", oid: commit.oid, path: file.path });
+    });
+    box.append(row);
+  });
+  return box;
+}
+
+function renderCommitBlock(commit: HistoryCommit, graphWidth: number): HTMLElement {
+  const expanded = expandedOid === commit.oid;
+  const block = el("div", "commit-block");
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = `commit-row${expanded ? " expanded" : ""}`;
+  row.dataset.focusKey = `commit:${commit.oid}`;
+  row.title = `${commit.subject}\n${commit.author} · ${commit.date}\n${commit.oid}${commit.refs ? `\n${commit.refs}` : ""}`;
+  row.addEventListener("click", () => toggleCommit(commit.oid));
+  row.append(graphSvg(commit, graphWidth));
+
+  const info = el("div", "commit-info");
+  info.append(el("div", "commit-subject", commit.subject || "（无提交说明）"));
+  const meta = el("div", "commit-meta");
+  const role = el("span", "role-pill", commit.roleName || commit.role || "未归属");
+  role.style.backgroundColor = commit.color || commit.laneColor;
+  meta.append(role);
+  if (commit.unmarked) {
+    meta.append(el("span", "badge", "未标记"));
+  }
+  commit.refs.split(",").map((item) => item.trim()).filter(Boolean).forEach((ref) => {
+    meta.append(el("span", "ref-badge", ref.replace("HEAD -> ", "HEAD → ")));
+  });
+  meta.append(el("span", "meta-text", commit.author));
+  meta.append(el("span", "meta-text", commit.date));
+  meta.append(el("span", "meta-text mono", commit.oid.slice(0, 7)));
+  info.append(meta);
+  row.append(info);
+  block.append(row);
+  if (expanded) {
+    block.append(renderCommitFiles(commit));
+  }
+  return block;
+}
+
+function renderHistorySection(): HTMLElement {
+  const section = el("section", "panel-section history-section");
+  const header = el("div", "section-header");
+  header.append(el("span", "section-title", "提交历史"));
+  if (history) {
+    const branchText = history.branch || (history.detached ? "分离 HEAD" : "");
+    if (branchText) {
+      const branchChip = el("span", "branch-chip", branchText);
+      branchChip.title = history.head ? `HEAD ${history.head}` : "";
+      header.append(branchChip);
+    }
+  }
+  if (historyLoading) {
+    header.append(el("span", "mini-loading", "读取中…"));
+  }
+  section.append(header);
+
+  if (historyError) {
+    section.append(el("div", "note error-note", historyError));
+  }
+  if (!history) {
+    if (historyLoading) {
+      section.append(el("div", "hint-inline", "正在读取提交历史…"));
+    } else if (!historyError) {
+      section.append(el("div", "hint-inline", "切换到提交页后读取提交历史。"));
+    }
+    return section;
+  }
+
+  const current = history;
+  if (current.legend.length > 0) {
+    const legend = el("div", "legend");
+    current.legend.forEach((item) => {
+      const entry = el("span", "legend-item");
+      const dot = el("span", "color-dot");
+      dot.style.backgroundColor = item.color;
+      entry.append(dot, el("span", "legend-name", item.name), el("span", "legend-count", String(item.count)));
+      entry.title = `${item.name}：${item.count} 次提交`;
+      legend.append(entry);
+    });
+    section.append(legend);
+  }
+
+  if (current.commits.length === 0) {
+    section.append(el("div", "empty", "当前分支还没有提交。"));
+  } else {
+    const list = el("div", "commit-list");
+    current.commits.forEach((commit) => list.append(renderCommitBlock(commit, current.graphWidth)));
+    section.append(list);
+  }
+  if (current.more) {
+    const moreRow = el("div", "more-row");
+    if (historyLimit < HISTORY_MAX) {
+      moreRow.append(button(historyLoading ? "读取中…" : "加载更多", "btn ghost", () => {
+        historyLimit = Math.min(HISTORY_MAX, historyLimit + HISTORY_PAGE);
+        requestHistory();
+        render();
+      }, historyLoading));
+    } else {
+      moreRow.append(el("span", "hint-inline", `仅显示最近 ${HISTORY_MAX} 条提交。`));
+    }
+    section.append(moreRow);
+  }
+  return section;
+}
+
+function renderCommitBody(): HTMLElement {
+  const container = el("div", "body commit-body");
+  if (!panel) {
+    if (!error) {
+      container.append(el("div", "empty", "请先打开一个 Git 仓库文件夹。"));
+    }
+    return container;
+  }
+  container.append(renderCommitForm());
+  container.append(renderHistorySection());
+  return container;
+}
+
+function captureScrollables(): Map<string, number> {
+  const positions = new Map<string, number>();
+  app.querySelectorAll<HTMLElement>("[data-scroll-key]").forEach((node) => {
+    const key = node.dataset.scrollKey;
+    if (key) {
+      positions.set(key, node.scrollTop);
+    }
+  });
+  return positions;
+}
+
+function restoreScrollables(positions: Map<string, number>): void {
+  app.querySelectorAll<HTMLElement>("[data-scroll-key]").forEach((node) => {
+    const key = node.dataset.scrollKey;
+    if (key && positions.has(key)) {
+      node.scrollTop = positions.get(key) ?? 0;
+    }
+  });
+}
+
 function render(): void {
+  const focus = captureFocus();
+  const scrollables = captureScrollables();
+  const scrollY = resetScroll ? 0 : window.scrollY;
+  resetScroll = false;
+
   app.replaceChildren();
   const wrapper = el("div", "workbench");
   wrapper.append(renderHeader());
+  wrapper.append(renderTabs());
   const errorBanner = renderError();
   if (errorBanner) {
     wrapper.append(errorBanner);
   }
-  if (busy && !panel) {
-    wrapper.append(el("div", "loading", "正在读取多工作树任务…"));
+  const noticeBanner = renderNotice();
+  if (noticeBanner) {
+    wrapper.append(noticeBanner);
   }
-  wrapper.append(renderBody());
-  if (busy && panel) {
-    wrapper.append(el("div", "status-line", "正在刷新任务…"));
+  if (activeTab === "tasks") {
+    if (tasksBusy && !panel) {
+      wrapper.append(el("div", "loading", "正在读取多工作树任务…"));
+    }
+    wrapper.append(renderTaskBody());
+    if (tasksBusy && panel) {
+      wrapper.append(el("div", "status-line", "正在刷新任务…"));
+    }
+  } else {
+    wrapper.append(renderCommitBody());
+  }
+  if (dialogOpen) {
+    wrapper.append(renderCommitDialog());
   }
   app.append(wrapper);
+  restoreScrollables(scrollables);
+  const restored = restoreFocus(focus);
+  if (dialogOpen && !restored) {
+    const autofocus = app.querySelector<HTMLElement>("[data-dialog-autofocus]");
+    autofocus?.focus({ preventScroll: true });
+  }
+  window.scrollTo(0, scrollY);
 }
 
 window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) => {
@@ -225,15 +1188,148 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
   if (!message || typeof message !== "object") {
     return;
   }
-  if (message.type === "state") {
-    panel = message.state;
-    error = message.error ?? null;
-  } else if (message.type === "error") {
-    error = message.message;
-  } else if (message.type === "busy") {
-    busy = message.busy;
+  switch (message.type) {
+    case "state": {
+      const newRoot = message.state?.root ?? null;
+      if (newRoot !== lastRoot) {
+        lastRoot = newRoot;
+        resetCommitState();
+        if (activeTab === "commit" && newRoot) {
+          requestHistory();
+          requestContext();
+        }
+      }
+      panel = message.state;
+      error = message.error ?? null;
+      if (panel) {
+        const main = panel.tasks.find((task) => task.isMain);
+        const head = main?.head ?? "";
+        const changed = lastMainHead !== null && head !== "" && head !== lastMainHead;
+        lastMainHead = head;
+        if (changed && activeTab === "commit") {
+          requestHistory();
+          requestContext();
+        }
+      } else {
+        lastMainHead = null;
+      }
+      render();
+      break;
+    }
+    case "error":
+      error = message.message;
+      commitBusy = false;
+      desktopBusy = false;
+      render();
+      break;
+    case "notice":
+      setNotice(message.message);
+      desktopBusy = false;
+      render();
+      break;
+    case "busy":
+      tasksBusy = message.busy;
+      render();
+      break;
+    case "history":
+      historyLoading = false;
+      if (message.history) {
+        history = message.history;
+        historyError = message.error ?? null;
+        if (expandedOid && !history.commits.some((commit) => commit.oid === expandedOid)) {
+          expandedOid = null;
+        }
+      } else {
+        historyError = message.error ?? "无法读取提交历史。";
+      }
+      render();
+      break;
+    case "commitFiles":
+      if (message.files) {
+        filesCache.set(message.oid, { loading: false, files: message.files, error: "" });
+      } else {
+        filesCache.set(message.oid, {
+          loading: false,
+          files: null,
+          error: message.error ?? "无法读取变更文件。",
+        });
+      }
+      render();
+      break;
+    case "commitContext": {
+      const responseKey = pathsKey(message.paths ?? []);
+      if (message.error || !message.context) {
+        if (responseKey !== pathsKey(selectedPathList())) {
+          render();
+          break;
+        }
+        contextLoading = false;
+        contextError = message.error ?? "无法读取提交信息。";
+        attributionReady = false;
+        pendingContextKey = "";
+        render();
+        break;
+      }
+      const ctx = message.context;
+      commitContext = ctx;
+      const available = new Set(ctx.changes.map((change) => change.path));
+      const nextSelected = new Set<string>();
+      selectedPaths.forEach((path) => {
+        if (available.has(path)) {
+          nextSelected.add(path);
+        }
+      });
+      const pruned = nextSelected.size !== selectedPaths.size;
+      selectedPaths = nextSelected;
+      const expectedKey = pathsKey(selectedPathList());
+      if (pruned || responseKey !== expectedKey) {
+        attributionReady = false;
+        if (pendingContextKey !== expectedKey) {
+          requestContext();
+        } else {
+          contextLoading = true;
+        }
+        render();
+        break;
+      }
+      contextLoading = false;
+      contextError = null;
+      attributionReady = true;
+      pendingContextKey = "";
+      applyAttribution(ctx);
+      render();
+      break;
+    }
+    case "committed": {
+      commitBusy = false;
+      commitMessage = "";
+      selectedPaths = new Set<string>();
+      dialogOpen = false;
+      dialogKind = null;
+      dialogAgentId = null;
+      lastForcedId = null;
+      attributionReady = false;
+      commitContext = null;
+      contextError = null;
+      contextLoading = false;
+      pendingContextKey = "";
+      if (message.result.head.oid) {
+        lastMainHead = message.result.head.oid;
+      }
+      requestHistory();
+      requestContext();
+      setNotice(`已提交 ${message.result.head.oid.slice(0, 7)}${message.result.identity.name ? `（${message.result.identity.name}）` : ""}`);
+      render();
+      break;
+    }
   }
-  render();
+});
+
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && dialogOpen && !commitBusy) {
+    closeCommitDialog();
+    render();
+  }
 });
 
 render();

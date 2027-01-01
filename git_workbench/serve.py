@@ -2,19 +2,51 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 import traceback
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .claims import ClaimStore
-from .collaboration import Collaborators
-from .gitrepo import GitFailure, Repository
+from .collaboration import (
+    Agent,
+    Collaborators,
+    agent_key,
+    agent_trailers,
+    assisted_by_trailers,
+)
+from .committing import attributed_message, clear_committed_claims, commit_context
+from .gitrepo import (
+    ACTION_NAMES,
+    Commit,
+    GitFailure,
+    Head,
+    Repository,
+    change_text,
+)
 from .local_state import load_state
 from .worktrees import TaskSnapshot, TaskState, task_commit_details, task_conflicts, task_states
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+_HISTORY_LIMIT_DEFAULT = 60
+_HISTORY_LIMIT_MAX = 200
+_MAX_DIFF_BYTES = 1_500_000
+_OID_PATTERN = re.compile(r"[0-9a-fA-F]{4,64}\Z")
+_LANE_COLORS = ("#77a7ff", "#4dd4ba", "#efbf6d", "#b695f3", "#ee8b9e", "#6dcfed", "#b4ce84")
+
+
+def load_profile() -> Collaborators:
+    try:
+        from PySide6.QtCore import QSettings
+    except ImportError:
+        return Collaborators.decode("")
+
+    custom = os.environ.get("GIT_WORKBENCH_SETTINGS", "")
+    settings = QSettings(custom, QSettings.Format.IniFormat) if custom else QSettings("GitWorkbench", "GitWorkbench")
+    return Collaborators.decode(settings.value("collaborators/profile", "", type=str))
 
 
 def task_payload(snapshot: TaskSnapshot) -> dict:
@@ -73,14 +105,342 @@ def tasks_payload(repo: Repository) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class _GraphEdge:
+    left: int
+    right: int
+    color: int
+    start: float
+    end: float
+
+
+@dataclass(frozen=True)
+class _GraphRow:
+    lane: int
+    color: int
+    edges: tuple[_GraphEdge, ...]
+    role: str = ""
+    hue: str = ""
+
+
+def _graph_rows(commits: tuple[Commit, ...], roles: tuple[str, ...],
+                role_colors: dict[str, str]) -> tuple[list[_GraphRow], int]:
+    lanes: list[tuple[str, int]] = []
+    colors = 0
+    width = 1
+    rows = []
+    for row_index, commit in enumerate(commits):
+        before = dict((oid, (column, color)) for column, (oid, color) in enumerate(lanes))
+        if commit.oid in before:
+            lane, color = before[commit.oid]
+            lanes.pop(lane)
+        else:
+            lane, color = len(lanes), colors
+            colors += 1
+        for index, parent in enumerate(commit.parents):
+            if parent not in {oid for oid, _ in lanes}:
+                parent_color = color if index == 0 else colors
+                colors += index != 0
+                lanes.insert(min(lane + index, len(lanes)), (parent, parent_color))
+        after = dict((oid, (column, color)) for column, (oid, color) in enumerate(lanes))
+        edges = []
+        for oid, (column, edge_color) in before.items():
+            if oid == commit.oid:
+                edges.append(_GraphEdge(column, lane, edge_color, 0, 0.5))
+            else:
+                edges.append(_GraphEdge(column, after[oid][0], edge_color, 0, 1))
+        for parent in commit.parents:
+            column, edge_color = after[parent]
+            edges.append(_GraphEdge(lane, column, edge_color, 0.5, 1))
+        role = roles[row_index] if roles else ""
+        rows.append(_GraphRow(lane, color, tuple(edges), role, role_colors.get(role, "")))
+        width = max(width, lane + 1, len(lanes))
+    return rows, width
+
+
+def _history_limit(params: dict) -> int:
+    raw = params.get("limit", _HISTORY_LIMIT_DEFAULT)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ValueError("历史条数无效。")
+    return min(raw, _HISTORY_LIMIT_MAX)
+
+
+def history_payload(repo: Repository, profile: Collaborators, limit: int) -> dict:
+    work = repo.state()
+    head = work.head
+    try:
+        commits = repo._history(head.oid if head.oid else None, limit + 1)
+    except GitFailure:
+        if head.oid:
+            raise
+        commits = ()
+    more = len(commits) > limit
+    commits = commits[:limit]
+    roles = tuple(profile.role(commit) for commit in commits)
+    role_colors = {role: profile.role_color(role) for role in roles}
+    rows, width = _graph_rows(commits, roles, role_colors)
+    items = []
+    for commit, role, row in zip(commits, roles, rows):
+        items.append({
+            "oid": commit.oid,
+            "parents": list(commit.parents),
+            "author": commit.author,
+            "email": commit.email,
+            "date": commit.date,
+            "refs": commit.refs,
+            "subject": commit.subject,
+            "role": role,
+            "roleName": profile.role_name(role),
+            "color": profile.role_color(role),
+            "unmarked": profile.is_unmarked(commit),
+            "lane": row.lane,
+            "laneColor": _LANE_COLORS[row.color % len(_LANE_COLORS)],
+            "edges": [{
+                "left": edge.left,
+                "right": edge.right,
+                "color": _LANE_COLORS[edge.color % len(_LANE_COLORS)],
+                "start": edge.start,
+                "end": edge.end,
+            } for edge in row.edges],
+        })
+    legend = []
+    for role in dict.fromkeys(roles):
+        legend.append({
+            "role": role,
+            "name": profile.role_name(role),
+            "color": profile.role_color(role),
+            "count": sum(1 for item in roles if item == role),
+        })
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "root": str(repo.root),
+        "name": repo.root.name or str(repo.root),
+        "branch": head.branch or "",
+        "detached": head.branch is None and head.oid is not None,
+        "head": head.oid or "",
+        "commits": items,
+        "graphWidth": width,
+        "more": more,
+        "legend": legend,
+    }
+
+
+def _find_commit(repo: Repository, oid: object) -> Commit:
+    value = str(oid or "").strip()
+    if not _OID_PATTERN.fullmatch(value):
+        raise GitFailure("提交编号无效。")
+    try:
+        commits = repo._read_commits("--max-count=1", value)
+    except GitFailure as error:
+        raise GitFailure("找不到指定的提交。") from error
+    if not commits:
+        raise GitFailure("找不到指定的提交。")
+    return commits[0]
+
+
+def commit_files_payload(repo: Repository, oid: object) -> dict:
+    commit = _find_commit(repo, oid)
+    files = repo.commit_files(commit)
+    return {
+        "oid": commit.oid,
+        "parents": list(commit.parents),
+        "subject": commit.subject,
+        "files": [{
+            "path": item.path,
+            "status": item.status,
+            "statusName": ACTION_NAMES.get(item.status, item.status),
+            "original": item.original,
+        } for item in files],
+    }
+
+
+def _repo_path(value: object) -> str:
+    if (not isinstance(value, str) or not value or "\x00" in value or "\\" in value
+            or value.startswith("/") or re.match(r"^[A-Za-z]:", value)):
+        raise GitFailure("文件路径无效。")
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        raise GitFailure("文件路径无效。")
+    return value
+
+
+def _missing_text() -> dict:
+    return {"exists": False, "text": "", "binary": False, "tooLarge": False}
+
+
+def _text_at(repo: Repository, revision: str, path: str) -> dict:
+    spec = f"{revision}:{path}"
+    size = repo._git("cat-file", "-s", spec, allowed=(0, 128), purpose="无法读取提交中的文件内容。")
+    if size.code != 0:
+        return _missing_text()
+    try:
+        byte_size = int(size.stdout.strip())
+    except ValueError as error:
+        raise GitFailure("无法读取提交中的文件内容。", size.output) from error
+    if byte_size > _MAX_DIFF_BYTES:
+        return {"exists": True, "text": "", "binary": False, "tooLarge": True}
+    result = repo._git("show", spec, allowed=(0, 128), purpose="无法读取提交中的文件内容。")
+    if result.code != 0:
+        return _missing_text()
+    text = result.stdout
+    if "\x00" in text or "\ufffd" in text:
+        return {"exists": True, "text": "", "binary": True, "tooLarge": False}
+    return {"exists": True, "text": text, "binary": False, "tooLarge": False}
+
+
+def commit_file_content_payload(repo: Repository, params: dict) -> dict:
+    commit = _find_commit(repo, params.get("oid"))
+    path = _repo_path(params.get("path"))
+    target = next((item for item in repo.commit_files(commit) if item.path == path), None)
+    if target is None:
+        raise GitFailure("该文件不在提交的变更列表中。")
+    before = (_missing_text() if not commit.parents or target.status == "A"
+              else _text_at(repo, commit.parents[0], target.original or target.path))
+    after = _missing_text() if target.status == "D" else _text_at(repo, commit.oid, target.path)
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "oid": commit.oid,
+        "parent": commit.parents[0] if commit.parents else "",
+        "subject": commit.subject,
+        "path": target.path,
+        "original": target.original,
+        "status": target.status,
+        "statusName": ACTION_NAMES.get(target.status, target.status),
+        "before": before,
+        "after": after,
+    }
+
+
+def _change_payload(change) -> dict:
+    return {
+        "path": change.path,
+        "original": change.original,
+        "staged": change.staged,
+        "working": change.working,
+        "conflicted": change.conflicted,
+        "status": change_text(change),
+    }
+
+
+def _agent_payload(profile: Collaborators, agent: Agent) -> dict:
+    role = agent_key(agent.id)
+    return {
+        "id": agent.id,
+        "name": agent.name,
+        "role": role,
+        "color": profile.role_color(role),
+    }
+
+
+def commit_context_payload(repo: Repository, profile: Collaborators, params: dict) -> dict:
+    raw_paths = params.get("paths") or []
+    if not isinstance(raw_paths, list) or any(not isinstance(path, str) for path in raw_paths):
+        raise ValueError("路径列表无效。")
+    work = repo.state()
+    by_path = {change.path: change for change in work.changes}
+    requested = tuple(dict.fromkeys(raw_paths))
+    selected = tuple(by_path[path] for path in requested if path in by_path)
+    missing = any(path not in by_path for path in requested)
+    if missing:
+        context_error = "所选文件的状态已变化，请检查工作区后再提交。"
+        forced = None
+        pending: tuple[tuple[str, int], ...] = ()
+    else:
+        context = commit_context(repo, profile, selected)
+        context_error = context.error
+        forced = context.agent if context.automatic and not context.error else None
+        pending = context.pending
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "root": str(repo.root),
+        "name": repo.root.name or str(repo.root),
+        "head": {"branch": work.head.branch, "oid": work.head.oid or ""},
+        "operation": work.operation or "",
+        "changes": [_change_payload(change) for change in work.changes],
+        "identities": {
+            "mine": {"id": "me", "name": "我 · 本人提交", "color": profile.role_color("mine")},
+            "agents": [_agent_payload(profile, agent) for agent in profile.agents],
+        },
+        "attribution": {
+            "forcedAgent": _agent_payload(profile, forced) if forced is not None else None,
+            "error": context_error,
+            "pending": [{"agentId": agent_id, "count": count} for agent_id, count in pending],
+        },
+    }
+
+
+def commit_payload(repo: Repository, profile: Collaborators, params: dict) -> dict:
+    raw_paths = params.get("paths")
+    if (not isinstance(raw_paths, list) or not raw_paths
+            or any(not isinstance(path, str) or not path for path in raw_paths)):
+        raise GitFailure("请勾选文件并填写提交说明。")
+    raw_message = params.get("message")
+    if not isinstance(raw_message, str) or not raw_message.strip():
+        raise GitFailure("请填写提交说明。")
+    message = raw_message.strip()
+    identity = params.get("identity")
+    if not isinstance(identity, dict) or identity.get("kind") not in ("me", "agent"):
+        raise GitFailure("提交前请选择身份。")
+    expected_raw = params.get("expectedHead")
+    if not isinstance(expected_raw, dict):
+        raise GitFailure("提交基线缺失，请刷新后重试。")
+    branch = expected_raw.get("branch")
+    oid = expected_raw.get("oid")
+    if (branch is not None and not isinstance(branch, str)) or not isinstance(oid, str) or not oid:
+        raise GitFailure("提交基线缺失，请刷新后重试。")
+    expected = Head(branch, oid)
+    work = repo.state()
+    by_path = {change.path: change for change in work.changes}
+    requested = tuple(dict.fromkeys(raw_paths))
+    if any(path not in by_path for path in requested):
+        raise GitFailure("所选文件的状态已变化，请检查工作区后再提交。")
+    selected = tuple(by_path[path] for path in requested)
+    context = commit_context(repo, profile, selected)
+    if context.error:
+        raise GitFailure(context.error)
+    if context.automatic:
+        agent = context.agent
+        assert agent is not None
+        if identity.get("kind") != "agent" or str(identity.get("id") or "").casefold() != agent.id.casefold():
+            raise GitFailure(f"所选文件已归属 Agent「{agent.name}」，提交前请选择该身份。")
+    elif identity.get("kind") == "me":
+        if assisted_by_trailers(message) or agent_trailers(message):
+            raise GitFailure("提交说明已有 Agent 标记，与本人提交冲突。请清除该标记。")
+        agent = None
+    else:
+        agent_id = str(identity.get("id") or "").strip()
+        if not agent_id:
+            raise GitFailure("请选择本次使用的 Agent。")
+        agent = next((item for item in profile.agents if item.id.casefold() == agent_id.casefold()), None)
+        if agent is None:
+            raise GitFailure("所选 Agent 已不在协作者名单中。")
+    final_message = attributed_message(message, agent) if agent is not None else message
+    repo.commit_selected(requested, final_message, expected)
+    if context.agent is not None and context.automatic:
+        clear_committed_claims(repo, profile, selected)
+    current = repo.state().head
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "head": {"branch": current.branch, "oid": current.oid or ""},
+        "message": final_message,
+        "identity": (
+            {"kind": "agent", "id": agent.id, "name": agent.name}
+            if agent is not None else {"kind": "me"}
+        ),
+    }
+
+
 class SidecarService:
-    def __init__(self, repo: Repository | None = None):
+    def __init__(self, repo: Repository | None = None, profile_loader=None):
         self.repo = repo
+        self._profile_loader = profile_loader
 
     def _require_repo(self) -> Repository:
         if self.repo is None:
             raise GitFailure("尚未打开仓库。")
         return self.repo
+
+    def _profile(self) -> Collaborators:
+        return (self._profile_loader or load_profile)()
 
     def _open(self, path: str) -> dict:
         folder = Path(path).expanduser() if path else Path.cwd()
@@ -90,6 +450,15 @@ class SidecarService:
     def _tasks(self) -> dict:
         return tasks_payload(self._require_repo())
 
+    def _history(self, params: dict) -> dict:
+        return history_payload(self._require_repo(), self._profile(), _history_limit(params))
+
+    def _commit_context(self, params: dict) -> dict:
+        return commit_context_payload(self._require_repo(), self._profile(), params)
+
+    def _commit(self, params: dict) -> dict:
+        return commit_payload(self._require_repo(), self._profile(), params)
+
     def dispatch(self, method: str, params: dict) -> dict:
         if method == "hello":
             return {"schemaVersion": SCHEMA_VERSION}
@@ -97,6 +466,16 @@ class SidecarService:
             return self._open(str(params.get("path") or ""))
         if method == "tasks":
             return self._tasks()
+        if method == "history":
+            return self._history(params)
+        if method == "commit_files":
+            return commit_files_payload(self._require_repo(), params.get("oid"))
+        if method == "commit_file_content":
+            return commit_file_content_payload(self._require_repo(), params)
+        if method == "commit_context":
+            return self._commit_context(params)
+        if method == "commit":
+            return self._commit(params)
         raise ValueError(f"不支持的操作：{method}")
 
 

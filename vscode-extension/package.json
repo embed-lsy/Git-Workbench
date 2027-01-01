@@ -1,8 +1,8 @@
 {
   "name": "git-workbench",
   "displayName": "Git 工作台",
-  "description": "在 Trae / VS Code 中查看 Git 工作台的多工作树任务状态与跨任务路径冲突。",
-  "version": "0.2.0",
+  "description": "在 Trae / VS Code 中查看 Git 工作台的多工作树任务、提交图和提交对比，并可按身份提交或打开桌面客户端。",
+  "version": "0.3.0",
   "publisher": "local",
   "private": true,
   "license": "MIT",
@@ -14,7 +14,8 @@
   ],
   "activationEvents": [
     "onView:gitWorkBench.sidebar",
-    "onCommand:gitWorkBench.refresh"
+    "onCommand:gitWorkBench.refresh",
+    "onCommand:gitWorkBench.openDesktop"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -41,6 +42,11 @@
         "command": "gitWorkBench.refresh",
         "title": "Git 工作台：刷新",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "gitWorkBench.openDesktop",
+        "title": "Git 工作台：打开桌面客户端",
+        "icon": "$(link-external)"
       }
     ],
     "configuration": {
@@ -55,6 +61,11 @@
           "type": "string",
           "default": "python",
           "description": "自动回退到 python -m git_workbench.serve 时使用的 Python 可执行文件。"
+        },
+        "gitWorkBench.desktopCommand": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "打开桌面客户端的命令。留空时依次查找与侧车可执行文件同目录的 `GitWorkbench.exe`、PATH 中的 `GitWorkbench.exe`，最后回退到 `python -m git_workbench`。可在命令后追加参数，当前仓库路径会自动附加在末尾。"
         }
       }
     }

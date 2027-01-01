@@ -2,7 +2,15 @@ import * as cp from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import type { TaskPanelState } from "./protocol";
+import type {
+  CommitContextState,
+  CommitFileContentState,
+  CommitFilesState,
+  CommitIdentity,
+  CommitResult,
+  HistoryState,
+  TaskPanelState,
+} from "./protocol";
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -19,7 +27,7 @@ export interface BackendOptions {
 
 const REQUEST_TIMEOUT_MS = 300_000;
 
-function splitCommand(value: string): string[] {
+export function splitCommand(value: string): string[] {
   const tokens: string[] = [];
   let current = "";
   let quote = "";
@@ -47,7 +55,7 @@ function splitCommand(value: string): string[] {
   return tokens;
 }
 
-function findOnPath(name: string): string | undefined {
+export function findOnPath(name: string): string | undefined {
   const directories = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
   const extensions = process.platform === "win32"
     ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
@@ -186,6 +194,31 @@ export class BackendClient {
 
   tasks(): Promise<TaskPanelState> {
     return this.request<TaskPanelState>("tasks");
+  }
+
+  history(limit: number): Promise<HistoryState> {
+    return this.request<HistoryState>("history", { limit });
+  }
+
+  commitFiles(oid: string): Promise<CommitFilesState> {
+    return this.request<CommitFilesState>("commit_files", { oid });
+  }
+
+  commitFileContent(oid: string, filePath: string): Promise<CommitFileContentState> {
+    return this.request<CommitFileContentState>("commit_file_content", { oid, path: filePath });
+  }
+
+  commitContext(paths: string[]): Promise<CommitContextState> {
+    return this.request<CommitContextState>("commit_context", { paths });
+  }
+
+  commit(args: {
+    paths: string[];
+    message: string;
+    identity: CommitIdentity;
+    expectedHead: { branch: string | null; oid: string };
+  }): Promise<CommitResult> {
+    return this.request<CommitResult>("commit", args);
   }
 
   dispose(): void {

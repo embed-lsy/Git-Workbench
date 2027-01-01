@@ -32,13 +32,157 @@ export interface TaskPanelState {
   tasks: TaskItem[];
 }
 
+export interface CommitEdge {
+  left: number;
+  right: number;
+  color: string;
+  start: number;
+  end: number;
+}
+
+export interface HistoryCommit {
+  oid: string;
+  parents: string[];
+  author: string;
+  email: string;
+  date: string;
+  refs: string;
+  subject: string;
+  role: string;
+  roleName: string;
+  color: string;
+  unmarked: boolean;
+  lane: number;
+  laneColor: string;
+  edges: CommitEdge[];
+}
+
+export interface HistoryLegend {
+  role: string;
+  name: string;
+  color: string;
+  count: number;
+}
+
+export interface HistoryState {
+  schemaVersion: number;
+  root: string;
+  name: string;
+  branch: string;
+  detached: boolean;
+  head: string;
+  commits: HistoryCommit[];
+  graphWidth: number;
+  more: boolean;
+  legend: HistoryLegend[];
+}
+
+export interface CommitFile {
+  path: string;
+  status: string;
+  statusName: string;
+  original: string | null;
+}
+
+export interface CommitFilesState {
+  oid: string;
+  parents: string[];
+  subject: string;
+  files: CommitFile[];
+}
+
+export interface ContentSide {
+  exists: boolean;
+  text: string;
+  binary: boolean;
+  tooLarge: boolean;
+}
+
+export interface CommitFileContentState {
+  schemaVersion: number;
+  oid: string;
+  parent: string;
+  subject: string;
+  path: string;
+  original: string | null;
+  status: string;
+  statusName: string;
+  before: ContentSide;
+  after: ContentSide;
+}
+
+export interface ChangeItem {
+  path: string;
+  original: string | null;
+  staged: string;
+  working: string;
+  conflicted: boolean;
+  status: string;
+}
+
+export interface AgentIdentity {
+  id: string;
+  name: string;
+  role: string;
+  color: string;
+}
+
+export interface CommitAttribution {
+  forcedAgent: AgentIdentity | null;
+  error: string;
+  pending: TaskPending[];
+}
+
+export interface CommitContextState {
+  schemaVersion: number;
+  root: string;
+  name: string;
+  head: { branch: string | null; oid: string };
+  operation: string;
+  changes: ChangeItem[];
+  identities: {
+    mine: { id: string; name: string; color: string };
+    agents: AgentIdentity[];
+  };
+  attribution: CommitAttribution;
+}
+
+export interface CommitIdentity {
+  kind: "me" | "agent";
+  id?: string;
+}
+
+export interface CommitResult {
+  schemaVersion: number;
+  head: { branch: string | null; oid: string };
+  message: string;
+  identity: { kind: "me" | "agent"; id?: string; name?: string };
+}
+
 export type WebviewToHostMessage =
   | { type: "ready" }
   | { type: "refresh" }
   | { type: "openFile"; taskPath: string; relativePath: string }
-  | { type: "openWorktree"; taskPath: string };
+  | { type: "openWorktree"; taskPath: string }
+  | { type: "loadHistory"; limit: number }
+  | { type: "loadCommitFiles"; oid: string }
+  | { type: "openCommitDiff"; oid: string; path: string }
+  | { type: "loadCommitContext"; paths: string[] }
+  | {
+      type: "commit";
+      paths: string[];
+      message: string;
+      identity: CommitIdentity;
+      expectedHead: { branch: string | null; oid: string };
+    }
+  | { type: "openDesktop" };
 
 export type HostToWebviewMessage =
   | { type: "state"; state: TaskPanelState | null; error?: string }
   | { type: "error"; message: string }
-  | { type: "busy"; busy: boolean };
+  | { type: "notice"; message: string }
+  | { type: "busy"; busy: boolean }
+  | { type: "history"; history: HistoryState | null; error?: string }
+  | { type: "commitFiles"; oid: string; files: CommitFilesState | null; error?: string }
+  | { type: "commitContext"; paths: string[]; context: CommitContextState | null; error?: string }
+  | { type: "committed"; result: CommitResult };

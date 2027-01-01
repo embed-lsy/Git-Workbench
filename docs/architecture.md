@@ -17,7 +17,7 @@ git_workbench/
   local_state.py       仓库本地 Git 元数据的原子读写和锁
   cli.py               控制台命令入口
   cli_entry.py         控制台发行程序启动脚本
-  serve.py             编辑器扩展使用的 JSON 行侧车服务
+  serve.py             编辑器扩展使用的 JSON 行侧车服务（历史、对比、归属和提交）
   external_editor.py   外部编辑器检测和启动
   task_panel.py        侧边栏任务与工作区面板
   statistics_page.py   柱状图、热力图、模块与提交明细
@@ -107,9 +107,13 @@ Qt 在 Windows 上使用当前用户配置存储这些数据。仓库级 worktre
 
 ## 编辑器扩展
 
-`vscode-extension/` 是 Trae / VS Code 扩展，界面由 Vite 打包的 Webview（TypeScript 原生 DOM/CSS）承载，扩展宿主负责启动侧车、定时和事件刷新、打开任务文件及工作树窗口。Webview 只通过 `postMessage` 与扩展宿主通信，不直接访问文件系统或 Git。
+`vscode-extension/` 是 Trae / VS Code 扩展，界面由 Vite 打包的 Webview（TypeScript 原生 DOM/CSS）承载。扩展宿主负责启动侧车、定时和事件刷新、打开任务文件及工作树窗口、创建对比虚拟文档和启动桌面客户端。Webview 只通过 `postMessage` 与扩展宿主通信，不直接访问文件系统或 Git。
 
-侧车 `git_workbench.serve` 由扩展宿主以子进程启动，通过 stdin/stdout 读写 JSON 行协议（当前协议版本 2，方法 `hello`、`open`、`tasks`），复用 `worktrees` 的多任务状态、跨任务路径重叠检测和 `claims` 的待提交登记统计。`python -m git_workbench.serve`、`python -m git_workbench.cli serve` 和发行版 `git-workbench serve` 提供同一入口。单仓库变更列表、暂存、提交、合并冲突处理、分支和远程操作由 IDE 内置 Git 负责，扩展不重复实现；Webview 只展示多 worktree 任务面板、路径重叠提醒并调用 IDE 原生打开文件/文件夹能力。桌面端合并操作栏的 **用外部编辑器打开…** 复用 `external_editor.py` 检测本机 VS Code / Trae 并支持自定义命令。
+Webview 保留 **任务** 页的多 worktree 任务卡片和跨任务路径重叠提醒，并新增 **提交** 页：工作区文件勾选与身份选择提交、提交图与按角色着色、展开提交文件、并排差异对比、加载更多和打开桌面客户端。提交图布局和颜色由侧车计算后返回，Webview 只按返回的泳道、连线和节点颜色绘制 SVG，不重复实现归属或图布局算法。
+
+侧车 `git_workbench.serve` 由扩展宿主以子进程启动，通过 stdin/stdout 读写 JSON 行协议（当前协议版本 3，方法 `hello`、`open`、`tasks`、`history`、`commit_files`、`commit_file_content`、`commit_context`、`commit`）。侧车复用 `worktrees` 的多任务状态和路径重叠检测、`claims` 的文件登记、`committing` 的提交归属规则、`collaboration` 的角色颜色和 `gitrepo` 的历史与提交操作，并以只读方式读取 `QSettings` 中共享的协作者配置。`python -m git_workbench.serve`、`python -m git_workbench.cli serve` 和发行版 `git-workbench serve` 提供同一入口。
+
+变更文件对比通过扩展注册的 `git-workbench-diff` 虚拟文档内容提供器实现，扩展宿主读取第一父提交和该提交两侧内容，再调用 IDE 差异编辑器打开新标签页；虚拟 URI 只含内部序号和文件名，不包含本机绝对路径，内容仅保存在扩展宿主内存中。二进制和超大文件返回标记后由宿主提示，不展开对比。合并冲突编辑、分支操作和远程操作仍由 IDE 内置 Git 与桌面端负责。桌面端合并操作栏的 **用外部编辑器打开…** 复用 `external_editor.py` 检测本机 VS Code / Trae 并支持自定义命令。
 
 ## 界面与动效
 
