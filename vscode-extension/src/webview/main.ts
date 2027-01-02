@@ -11,6 +11,7 @@ import type {
   HistoryCommit,
   HistoryState,
   HostToWebviewMessage,
+  SettingsState,
   TaskItem,
   TaskPanelState,
   WebviewToHostMessage,
@@ -33,7 +34,28 @@ declare function acquireVsCodeApi(): {
 const vscode = acquireVsCodeApi();
 const app = document.getElementById("app") as HTMLElement;
 
-type Tab = "tasks" | "commit";
+type Tab = "tasks" | "commit" | "settings";
+
+interface SettingsAgentDraft {
+  id: string;
+  name: string;
+  email: string;
+  aliases: string[];
+  marker: string;
+  nameAliases: string[];
+}
+
+interface SettingsDraft {
+  defaultRemote: string;
+  newRemoteName: string;
+  newRemoteUrl: string;
+  upstreamRemote: string;
+  upstreamBranch: string;
+  mine: string;
+  agents: SettingsAgentDraft[];
+  identityName: string;
+  identityEmail: string;
+}
 
 interface FocusInfo {
   key: string;
@@ -85,8 +107,20 @@ let commitMessage = "";
 let commitBusy = false;
 let desktopBusy = false;
 let dialogOpen = false;
-let dialogKind: "me" | "agent" | null = null;
+let dialogKind: "me" | "agent" | "push" | "upstream" | null = null;
 let dialogAgentId: string | null = null;
+let showRemoteBranches = true;
+let remoteDialogBranch = "";
+let remoteDialogRemote = "";
+let remoteDialogTarget = "";
+let remoteDialogUpstream = false;
+let settings: SettingsState | null = null;
+let settingsError: string | null = null;
+let settingsBusy = false;
+let configLanguage = "auto";
+let configFrequency: "daily" | "weekly" | "monthly" | "never" = "daily";
+let settingsDraft: SettingsDraft | null = null;
+let settingsDirty = false;
 
 interface MessageTrailers {
   assisted: string[];
@@ -110,6 +144,22 @@ function el<K extends keyof HTMLElementTagNameMap>(
     node.textContent = text;
   }
   return node;
+}
+
+const REF_ICONS: Record<string, string> = {
+  local:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg>',
+  remote:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>',
+  tag:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1" fill="currentColor" stroke="none"/></svg>',
+};
+
+function refIcon(kind: string): HTMLSpanElement {
+  const icon = el("span", "ref-badge-icon");
+  icon.innerHTML = REF_ICONS[kind] ?? "";
+  icon.setAttribute("aria-hidden", "true");
+  return icon;
 }
 
 function button(text: string, className: string, action: () => void, disabled = false): HTMLButtonElement {
@@ -558,11 +608,32 @@ function renderContextMenu(state: ContextMenuState): HTMLElement | null {
     menu.append(item);
   };
   const addSeparator = () => menu.append(el("div", "context-menu-separator"));
+  const addCommand = (label: string, onClick: () => void, disabled = false, reason = "", key = "") => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "context-menu-item";
+    item.textContent = label;
+    item.disabled = disabled;
+    item.setAttribute("role", "menuitem");
+    item.dataset.focusKey = `context-menu:${key || label}`;
+    if (reason) {
+      item.title = reason;
+    }
+    item.addEventListener("click", () => {
+      contextMenu = null;
+      onClick();
+      render();
+    });
+    menu.append(item);
+  };
 
   const branches = history.localBranches.filter((branch) => branch.oid === commit.oid);
   const others = branches.filter((branch) => !branch.current);
   const currentBranch = history.branch && !history.detached ? history.branch : "";
   const noBranchReason = branches.length === 0 ? t("This commit has no local branches") : t("This commit only has the current branch");
+  const pushRemotes = history.remotes.filter((remote) => remote.pushUrls.length > 0);
+  const fetchRemotes = history.remotes.filter((remote) => remote.fetchUrls.length > 0);
+  const remoteReason = pushRemotes.length === 0 ? t("Add a remote first") : "";
 
   addItem("restore", t("Restore to this commit…"));
   addSeparator();
@@ -581,11 +652,149 @@ function renderContextMenu(state: ContextMenuState): HTMLElement | null {
     !currentBranch ? t("Current HEAD is not on a local branch") : others.length === 0 ? noBranchReason : "",
   );
   addSeparator();
+  addCommand(
+    t("Push branch…"),
+    () => openRemoteDialog("push", commit.oid),
+    settingsBusy || branches.length === 0 || pushRemotes.length === 0,
+    branches.length === 0 ? noBranchReason : remoteReason,
+    "push",
+  );
+  addCommand(
+    t("Set upstream…"),
+    () => openRemoteDialog("upstream", commit.oid),
+    settingsBusy || !currentBranch || pushRemotes.length === 0,
+    !currentBranch ? t("Current HEAD is not on a local branch") : remoteReason,
+    "upstream",
+  );
+  for (const remote of fetchRemotes) {
+    addCommand(
+      t("Fetch from {0}", remote.name),
+      () => {
+        settingsBusy = true;
+        send({ type: "fetchRemote", remote: remote.name });
+      },
+      settingsBusy,
+      settingsBusy ? t("Another operation is in progress; please wait.") : "",
+      `fetch:${remote.name}`,
+    );
+  }
+  addSeparator();
   addItem("classify", commit.overridden ? t("Change local attribution…") : t("Attribute to…"));
   if (commit.overridden) {
     addItem("clearClassification", t("Clear local attribution"));
   }
   return menu;
+}
+
+function openRemoteDialog(kind: "push" | "upstream", oid: string): void {
+  if (!history) {
+    return;
+  }
+  const branches = history.localBranches.filter((branch) => branch.oid === oid);
+  const preferred = branches.find((branch) => branch.current) ?? branches[0];
+  const choices = history.remotes.filter((remote) => kind === "push" ? remote.pushUrls.length : remote.fetchUrls.length);
+  const remembered = settings?.defaultRemote || history.upstream.remote || choices[0]?.name || "";
+  remoteDialogBranch = preferred?.name ?? "";
+  remoteDialogRemote = choices.some((remote) => remote.name === remembered) ? remembered : (choices[0]?.name ?? "");
+  remoteDialogTarget = history.upstream.branch || preferred?.name || "";
+  remoteDialogUpstream = !history.upstream.remote;
+  dialogKind = kind;
+  dialogOpen = true;
+}
+
+function submitRemoteDialog(): void {
+  if (!history || settingsBusy || (dialogKind !== "push" && dialogKind !== "upstream")) {
+    return;
+  }
+  const branch = remoteDialogTarget.trim();
+  if (!branch || !remoteDialogRemote) {
+    return;
+  }
+  const expectedHead: CommitActionHead = { branch: history.branch || null, oid: history.head };
+  if (dialogKind === "push") {
+    send({
+      type: "pushBranch", remote: remoteDialogRemote, branch,
+      source: remoteDialogBranch, setUpstream: remoteDialogUpstream, expectedHead,
+    });
+  } else {
+    send({ type: "setUpstream", remote: remoteDialogRemote, branch, expectedHead });
+  }
+  settingsBusy = true;
+  dialogOpen = false;
+  dialogKind = null;
+  render();
+}
+
+function renderRemoteDialog(): HTMLElement {
+  const backdrop = el("div", "modal-backdrop");
+  const dialog = el("div", "modal-dialog");
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  const kind = dialogKind === "upstream" ? "upstream" : "push";
+  dialog.append(el("div", "modal-title", kind === "push" ? t("Push branch") : t("Set upstream")));
+  dialog.append(el("div", "modal-meta", t("Current branch: {0}", history?.branch || t("Detached HEAD"))));
+
+  const field = (label: string, control: HTMLElement): HTMLElement => {
+    const box = el("div", "modal-field");
+    box.append(el("div", "field-label", label), control);
+    return box;
+  };
+  const remotes = history?.remotes.filter(
+    (remote) => kind === "push" ? remote.pushUrls.length > 0 : remote.fetchUrls.length > 0,
+  ) ?? [];
+  const remoteSelect = el("select", "modal-select");
+  remotes.forEach((remote) => {
+    const option = el("option", "", remote.title || remote.name);
+    option.value = remote.name;
+    option.selected = remote.name === remoteDialogRemote;
+    remoteSelect.append(option);
+  });
+  remoteSelect.addEventListener("change", () => { remoteDialogRemote = remoteSelect.value; });
+  dialog.append(field(t("Remote"), remoteSelect));
+
+  if (kind === "push" && history) {
+    const branchSelect = el("select", "modal-select");
+    history.localBranches.forEach((branch) => {
+      const option = el("option", "", branch.name);
+      option.value = branch.name;
+      option.selected = branch.name === remoteDialogBranch;
+      branchSelect.append(option);
+    });
+    branchSelect.addEventListener("change", () => {
+      remoteDialogBranch = branchSelect.value;
+      if (!remoteDialogTarget || remoteDialogTarget === history?.branch) {
+        remoteDialogTarget = branchSelect.value;
+      }
+    });
+    dialog.append(field(t("Local branch"), branchSelect));
+  }
+
+  const target = el("input", "modal-select");
+  target.type = "text";
+  target.value = remoteDialogTarget;
+  target.placeholder = t("Remote branch name");
+  target.addEventListener("input", () => { remoteDialogTarget = target.value; });
+  dialog.append(field(kind === "push" ? t("Push to branch") : t("Upstream branch"), target));
+
+  if (kind === "push") {
+    const optionRow = el("label", "modal-choice");
+    const check = el("input");
+    check.type = "checkbox";
+    check.checked = remoteDialogUpstream;
+    check.addEventListener("change", () => { remoteDialogUpstream = check.checked; });
+    optionRow.append(check, el("span", "", t("Set as upstream for this branch")));
+    dialog.append(optionRow);
+  }
+
+  const actions = el("div", "modal-actions");
+  actions.append(
+    button(t("Cancel"), "btn", () => { dialogOpen = false; dialogKind = null; render(); }),
+    button(kind === "push" ? t("Push") : t("Apply"), "btn primary", submitRemoteDialog,
+      settingsBusy || !remoteDialogRemote || !remoteDialogTarget.trim()),
+  );
+  dialog.append(actions);
+  backdrop.append(dialog);
+  return backdrop;
 }
 
 function switchTab(tab: Tab): void {
@@ -602,6 +811,10 @@ function switchTab(tab: Tab): void {
     if (!commitContext && !contextLoading) {
       requestContext();
     }
+  }
+  if (tab === "settings" && !settingsBusy) {
+    settingsBusy = true;
+    send({ type: "loadSettings" });
   }
   render();
 }
@@ -655,6 +868,7 @@ function renderTabs(): HTMLElement {
   nav.append(
     makeTab("tasks", t("Tasks"), panel?.tasks.length),
     makeTab("commit", t("Commit")),
+    makeTab("settings", t("Settings")),
   );
   return nav;
 }
@@ -1212,8 +1426,32 @@ function renderCommitBlock(commit: HistoryCommit, graphWidth: number): HTMLEleme
   if (commit.unmarked) {
     meta.append(el("span", "badge", t("Unmarked")));
   }
+  const localNames = new Set((history?.localBranches ?? []).map((branch) => branch.name));
+  const remoteNames = new Set((history?.remoteBranches ?? []).map((branch) => branch.name));
   commit.refs.split(",").map((item) => item.trim()).filter(Boolean).forEach((ref) => {
-    meta.append(el("span", "ref-badge", ref.replace("HEAD -> ", "HEAD → ")));
+    const label = ref.replace("HEAD -> ", "HEAD → ");
+    let kind = "";
+    let extra = "";
+    if (label.startsWith("HEAD →")) {
+      kind = "local";
+      extra = " head";
+    } else if (label.startsWith("tag: ")) {
+      kind = "tag";
+    } else if (remoteNames.has(label)) {
+      if (!showRemoteBranches) {
+        return;
+      }
+      kind = "remote";
+    } else if (localNames.has(label)) {
+      kind = "local";
+    }
+    const badge = el("span", kind ? `ref-badge ${kind}${extra}` : "ref-badge");
+    badge.title = label;
+    if (kind) {
+      badge.append(refIcon(kind));
+    }
+    badge.append(el("span", "ref-badge-label", label));
+    meta.append(badge);
   });
   meta.append(el("span", "meta-text", commit.author));
   meta.append(el("span", "meta-text", commit.date));
@@ -1306,6 +1544,283 @@ function renderCommitBody(): HTMLElement {
   return container;
 }
 
+function syncSettingsDraft(): void {
+  const remotes = settings?.remotes ?? [];
+  settingsDraft = {
+    defaultRemote: settings?.defaultRemote || settings?.upstream.remote || remotes[0]?.name || "",
+    newRemoteName: "",
+    newRemoteUrl: "",
+    upstreamRemote: settings?.upstream.remote || settings?.defaultRemote || remotes[0]?.name || "",
+    upstreamBranch: settings?.upstream.branch || settings?.head.branch || "",
+    mine: (settings?.collaborators.mine ?? []).join(", "),
+    agents: (settings?.collaborators.agents ?? []).map((agent) => ({
+      ...agent, aliases: [...agent.aliases], nameAliases: [...agent.nameAliases],
+    })),
+    identityName: settings?.identity.name ?? "",
+    identityEmail: settings?.identity.email ?? "",
+  };
+  settingsDirty = false;
+}
+
+function settingsCard(title: string): HTMLElement {
+  const box = el("section", "settings-card");
+  const head = el("div", "section-header");
+  head.append(el("span", "section-title", title));
+  box.append(head);
+  return box;
+}
+
+function settingsRow(...nodes: HTMLElement[]): HTMLElement {
+  const line = el("div", "settings-row");
+  nodes.forEach((node) => line.append(node));
+  return line;
+}
+
+function settingsText(value: string, placeholder: string, onChange: (value: string) => void,
+                      disabled = false): HTMLInputElement {
+  const input = el("input", "modal-select settings-text");
+  input.type = "text";
+  input.value = value;
+  input.placeholder = placeholder;
+  input.disabled = disabled;
+  input.addEventListener("input", () => {
+    onChange(input.value);
+    settingsDirty = true;
+  });
+  return input;
+}
+
+function settingsSelect(value: string, options: Array<{ value: string; label: string }>,
+                        onChange: (value: string) => void, disabled = false): HTMLSelectElement {
+  const select = el("select", "modal-select settings-select");
+  select.disabled = disabled;
+  options.forEach((option) => {
+    const node = el("option", "", option.label);
+    node.value = option.value;
+    node.selected = option.value === value;
+    select.append(node);
+  });
+  select.addEventListener("change", () => onChange(select.value));
+  return select;
+}
+
+function settingsRun(action: () => void): void {
+  if (settingsBusy) {
+    return;
+  }
+  settingsBusy = true;
+  settingsDirty = false;
+  action();
+  render();
+}
+
+function settingsExpectedHead(): CommitActionHead {
+  return { branch: settings?.head.branch ?? null, oid: settings?.head.oid ?? "" };
+}
+
+function renderAppearanceCard(): HTMLElement {
+  const card = settingsCard(t("Language & display"));
+  card.append(settingsRow(
+    el("span", "field-label", t("Language")),
+    settingsSelect(configLanguage, [
+      { value: "auto", label: t("Follow IDE language") },
+      { value: "zh", label: "简体中文" },
+      { value: "en", label: "English" },
+    ], (value) => settingsRun(() => send({ type: "setConfig", key: "language", value })), settingsBusy),
+  ));
+  const toggleRow = el("label", "settings-item");
+  const toggle = el("input");
+  toggle.type = "checkbox";
+  toggle.checked = showRemoteBranches;
+  toggle.disabled = settingsBusy;
+  toggle.addEventListener("change", () => {
+    settingsRun(() => send({ type: "setConfig", key: "showRemoteBranches", value: toggle.checked }));
+  });
+  toggleRow.append(toggle, el("span", "", t("Show remote branch labels in the commit graph")));
+  card.append(settingsRow(toggleRow));
+  return card;
+}
+
+function renderUpdatesCard(): HTMLElement {
+  const card = settingsCard(t("Updates"));
+  card.append(settingsRow(
+    el("span", "field-label", t("Check frequency")),
+    settingsSelect(configFrequency, [
+      { value: "daily", label: t("Every day") },
+      { value: "weekly", label: t("Every week") },
+      { value: "monthly", label: t("Every month") },
+      { value: "never", label: t("Never") },
+    ], (value) => settingsRun(() => send({
+      type: "setConfig", key: "updateCheckFrequency", value,
+    })), settingsBusy),
+  ));
+  card.append(settingsRow(
+    button(t("Check for updates now"), "btn", () => settingsRun(() => send({ type: "checkUpdates" })), settingsBusy),
+    el("span", "field-hint subtle", t("Checks the release page and opens it when a new version is available.")),
+  ));
+  return card;
+}
+
+function renderRemotesCard(): HTMLElement {
+  const card = settingsCard(t("Remotes"));
+  const remotes = settings?.remotes ?? [];
+  if (remotes.length === 0) {
+    card.append(el("div", "hint", t("No remotes configured. Add one below.")));
+  } else {
+    const list = el("div", "settings-list");
+    remotes.forEach((remote) => {
+      const item = el("div", "settings-item");
+      item.append(el("span", "settings-name", remote.name));
+      item.append(el("span", "field-hint subtle", remote.title || remote.fetchUrls.join(", ")));
+      const fetch = button(t("Fetch"), "btn ghost small", () => {
+        settingsRun(() => send({ type: "fetchRemote", remote: remote.name }));
+      }, settingsBusy || remote.fetchUrls.length === 0);
+      item.append(fetch);
+      list.append(item);
+    });
+    card.append(list);
+  }
+  if (settings?.remoteBranches.length) {
+    card.append(el("div", "field-hint subtle",
+      t("{0} remote-tracking branches", settings.remoteBranches.length)));
+  }
+
+  const remoteOptions = remotes.map((remote) => ({ value: remote.name, label: remote.title || remote.name }));
+  card.append(settingsRow(
+    el("span", "field-label", t("Default push remote")),
+    settingsSelect(settingsDraft?.defaultRemote ?? "", remoteOptions,
+      (name) => settingsRun(() => send({ type: "defaultRemote", name })),
+      settingsBusy || remoteOptions.length === 0),
+  ));
+
+  const upstreamLabel = settings?.upstream.remote
+    ? t("Current upstream: {0}/{1}", settings.upstream.remote, settings.upstream.branch)
+    : t("No upstream configured for the current branch");
+  card.append(el("div", "field-hint subtle", upstreamLabel));
+  card.append(settingsRow(
+    el("span", "field-label", t("Upstream")),
+    settingsSelect(settingsDraft?.upstreamRemote ?? "", remoteOptions,
+      (value) => { if (settingsDraft) settingsDraft.upstreamRemote = value; }, settingsBusy),
+    settingsText(settingsDraft?.upstreamBranch ?? "", t("Remote branch name"),
+      (value) => { if (settingsDraft) settingsDraft.upstreamBranch = value; }, settingsBusy),
+    button(t("Apply"), "btn", () => {
+      const draft = settingsDraft;
+      if (!draft || !draft.upstreamRemote || !draft.upstreamBranch.trim()) {
+        return;
+      }
+      settingsRun(() => send({
+        type: "setUpstream", remote: draft.upstreamRemote,
+        branch: draft.upstreamBranch.trim(), expectedHead: settingsExpectedHead(),
+      }));
+    }, settingsBusy || remoteOptions.length === 0),
+  ));
+
+  const name = settingsText(settingsDraft?.newRemoteName ?? "", t("Remote name"),
+    (value) => { if (settingsDraft) settingsDraft.newRemoteName = value; }, settingsBusy);
+  const url = settingsText(settingsDraft?.newRemoteUrl ?? "", t("HTTPS or SSH URL"),
+    (value) => { if (settingsDraft) settingsDraft.newRemoteUrl = value; }, settingsBusy);
+  card.append(settingsRow(name, url, button(t("Add remote"), "btn primary", () => {
+    const draft = settingsDraft;
+    if (!draft || !draft.newRemoteName.trim() || !draft.newRemoteUrl.trim()) {
+      return;
+    }
+    settingsRun(() => send({
+      type: "remoteAdd", name: draft.newRemoteName.trim(), url: draft.newRemoteUrl.trim(),
+    }));
+  }, settingsBusy || !settingsDraft?.newRemoteName.trim() || !settingsDraft?.newRemoteUrl.trim())));
+  return card;
+}
+
+function renderIdentityCard(): HTMLElement {
+  const card = settingsCard(t("Collaborators & identity"));
+  card.append(el("div", "field-hint subtle",
+    t("The collaborator list is shared across projects on this machine.")));
+  card.append(settingsRow(
+    el("span", "field-label", t("My author emails")),
+    settingsText(settingsDraft?.mine ?? "", t("Separate multiple emails with commas"),
+      (value) => { if (settingsDraft) settingsDraft.mine = value; }, settingsBusy),
+  ));
+
+  const list = el("div", "settings-list");
+  (settingsDraft?.agents ?? []).forEach((agent, index) => {
+    const line = el("div", "settings-item");
+    line.append(settingsText(agent.name, t("Agent name"),
+      (value) => { if (settingsDraft) settingsDraft.agents[index].name = value; }, settingsBusy));
+    line.append(settingsText(agent.email, t("Primary email"),
+      (value) => { if (settingsDraft) settingsDraft.agents[index].email = value; }, settingsBusy));
+    line.append(button(t("Remove"), "btn ghost small", () => {
+      if (!settingsDraft) return;
+      settingsDraft.agents.splice(index, 1);
+      settingsDirty = true;
+      render();
+    }, settingsBusy));
+    list.append(line);
+  });
+  card.append(list);
+  card.append(settingsRow(
+    button(t("Add agent"), "btn ghost small", () => {
+      if (!settingsDraft) return;
+      const taken = new Set(settingsDraft.agents.map((agent) => agent.id));
+      let index = 1;
+      while (taken.has(`agent-${index}`)) index += 1;
+      settingsDraft.agents.push({
+        id: `agent-${index}`, name: "", email: "", aliases: [], marker: "", nameAliases: [],
+      });
+      settingsDirty = true;
+      render();
+    }, settingsBusy),
+    button(t("Save collaborators"), "btn primary", () => {
+      const draft = settingsDraft;
+      if (!draft) return;
+      const collaborators = {
+        mine: draft.mine.split(/[\s,，;；]+/).filter(Boolean),
+        agents: draft.agents.filter((agent) => agent.name.trim()).map((agent) => ({
+          id: agent.id, name: agent.name.trim(), email: agent.email.trim(),
+          aliases: agent.aliases, marker: agent.marker, nameAliases: agent.nameAliases,
+        })),
+        overrides: {},
+      };
+      settingsRun(() => send({ type: "collaboratorsSave", collaborators }));
+    }, settingsBusy),
+  ));
+
+  card.append(settingsRow(
+    el("span", "field-label", t("Commit identity")),
+    settingsText(settingsDraft?.identityName ?? "", t("Name"),
+      (value) => { if (settingsDraft) settingsDraft.identityName = value; }, settingsBusy),
+    settingsText(settingsDraft?.identityEmail ?? "", t("Email"),
+      (value) => { if (settingsDraft) settingsDraft.identityEmail = value; }, settingsBusy),
+    button(t("Save identity"), "btn", () => {
+      const draft = settingsDraft;
+      if (!draft) return;
+      settingsRun(() => send({ type: "identitySave", name: draft.identityName, email: draft.identityEmail }));
+    }, settingsBusy),
+  ));
+  return card;
+}
+
+function renderSettingsBody(): HTMLElement {
+  const container = el("div", "body settings-body");
+  if (settingsError) {
+    container.append(el("div", "banner error", settingsError));
+  }
+  if (!settings || !settingsDraft) {
+    container.append(el("div", "empty",
+      settingsBusy ? t("Loading settings…") : t("Open a Git repository folder first.")));
+    if (!settingsBusy) {
+      container.append(settingsRow(button(t("Retry"), "btn", () => {
+        settingsRun(() => send({ type: "loadSettings" }));
+      })));
+    }
+    return container;
+  }
+  container.append(renderAppearanceCard());
+  container.append(renderUpdatesCard());
+  container.append(renderRemotesCard());
+  container.append(renderIdentityCard());
+  return container;
+}
+
 function captureScrollables(): Map<string, number> {
   const positions = new Map<string, number>();
   app.querySelectorAll<HTMLElement>("[data-scroll-key]").forEach((node) => {
@@ -1352,11 +1867,14 @@ function render(): void {
     if (tasksBusy && panel) {
       wrapper.append(el("div", "status-line", t("Refreshing tasks…")));
     }
-  } else {
+  } else if (activeTab === "commit") {
     wrapper.append(renderCommitBody());
+  } else {
+    wrapper.append(renderSettingsBody());
   }
   if (dialogOpen) {
-    wrapper.append(renderCommitDialog());
+    wrapper.append(dialogKind === "push" || dialogKind === "upstream"
+      ? renderRemoteDialog() : renderCommitDialog());
   }
   app.append(wrapper);
   let menuNode: HTMLElement | null = null;
@@ -1397,6 +1915,28 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
       render();
       break;
     }
+    case "config": {
+      configLanguage = message.language;
+      configFrequency = message.updateCheckFrequency;
+      showRemoteBranches = message.showRemoteBranches;
+      render();
+      break;
+    }
+    case "settings": {
+      settings = message.settings;
+      settingsError = message.error ?? null;
+      settingsBusy = false;
+      if (!settingsDirty || !settingsDraft) {
+        syncSettingsDraft();
+      }
+      render();
+      break;
+    }
+    case "operationDone": {
+      settingsBusy = false;
+      render();
+      break;
+    }
     case "state": {
       const newRoot = message.state?.root ?? null;
       if (newRoot !== lastRoot) {
@@ -1428,12 +1968,14 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
       error = message.message;
       commitBusy = false;
       desktopBusy = false;
+      settingsBusy = false;
       render();
       break;
     case "notice":
       error = null;
       setNotice(message.message);
       desktopBusy = false;
+      settingsBusy = false;
       render();
       break;
     case "busy":

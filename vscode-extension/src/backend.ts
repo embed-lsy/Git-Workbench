@@ -14,6 +14,7 @@ import type {
   HistoryState,
   RestorePlan,
   RestoreResult,
+  SettingsState,
   TaskPanelState,
 } from "./protocol";
 import { t } from "./i18n";
@@ -258,6 +259,44 @@ export class BackendClient {
 
   classifyCommit(args: { oid: string; role: string }): Promise<ClassifyResult> {
     return this.request<ClassifyResult>("classify_commit", args);
+  }
+
+  settings(): Promise<SettingsState> {
+    return this.request<SettingsState>("settings");
+  }
+
+  remoteAdd(name: string, url: string): Promise<unknown> {
+    return this.request("remote_add", { name, url });
+  }
+
+  defaultRemote(name: string): Promise<unknown> {
+    return this.request("default_remote", { name });
+  }
+
+  fetchRemote(remote: string, prune = false): Promise<unknown> {
+    return this.request("fetch", { remote, prune });
+  }
+
+  setUpstream(args: { remote: string; branch: string; expectedHead: CommitActionHead }): Promise<unknown> {
+    return this.request("set_upstream", args);
+  }
+
+  pushBranch(args: {
+    remote: string;
+    branch: string;
+    source: string;
+    setUpstream: boolean;
+    expectedHead: CommitActionHead;
+  }): Promise<unknown> {
+    return this.request("push", args);
+  }
+
+  collaboratorsSave(collaborators: Record<string, unknown>): Promise<unknown> {
+    return this.request("collaborators_save", { collaborators });
+  }
+
+  identitySave(name: string, email: string): Promise<unknown> {
+    return this.request("identity_save", { name, email });
   }
 
   dispose(): void {

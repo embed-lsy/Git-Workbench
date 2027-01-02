@@ -109,6 +109,6 @@ npm run typecheck
 npm run package:vsix
 ```
 
-VSIX 输出在 `vscode-extension/` 目录下。扩展 0.5.0 继续使用侧车协议版本 4；使用发行包作为侧车时，需要先重新运行 `build-desktop.ps1` 更新 `git-workbench.exe`，或把 `gitWorkBench.backendCommand` 指向包含新接口的源码/可执行文件。完整说明见 [编辑器扩展](extension.md)。
+VSIX 输出在 `vscode-extension/` 目录下。扩展 0.5.0 使用侧车协议版本 5；使用发行包作为侧车时，需要先重新运行 `build-desktop.ps1` 更新 `git-workbench.exe`，或把 `gitWorkBench.backendCommand` 指向包含新接口的源码/可执行文件。完整说明见 [编辑器扩展](extension.md)。
 
 桌面端版本号位于 `git_workbench/version.py`，扩展版本号位于 `vscode-extension/package.json`。发布时将两者的版本与发布标签 `vX.Y.Z` 保持一致，更新检查会读取最新发布记录的 `tag_name`。桌面端可用环境变量 `GIT_WORKBENCH_UPDATE_FEED` 指向本地或测试发布源，扩展可用设置项 `gitWorkBench.updateFeedUrl`。

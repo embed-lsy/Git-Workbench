@@ -17,6 +17,11 @@ import type {
 import { UPDATE_FREQUENCIES, checkForUpdates, isCheckDue } from "./updates";
 import { language as activeLanguage, t } from "./i18n";
 
+type SettingsAction = Extract<WebviewToHostMessage, {
+  type: "remoteAdd" | "defaultRemote" | "fetchRemote" | "setUpstream" | "pushBranch"
+    | "collaboratorsSave" | "identitySave";
+}>;
+
 const TASK_POLL_INTERVAL_MS = 5_000;
 const UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000;
 const UPDATE_START_DELAY_MS = 1_500;
@@ -83,6 +88,10 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         }
         if (event.affectsConfiguration("gitWorkBench.updateCheckFrequency")) {
           void this.autoCheckUpdates();
+        }
+        if (["language", "updateCheckFrequency", "showRemoteBranches"].some(
+          (key) => event.affectsConfiguration(`gitWorkBench.${key}`))) {
+          this.postConfig();
         }
         if (["backendCommand", "pythonPath", "desktopCommand"].some((key) => event.affectsConfiguration(`gitWorkBench.${key}`))) {
           this.resetBackend();
@@ -204,6 +213,89 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
 
   private postError(error: unknown): void {
     this.post({ type: "error", message: describeError(error) });
+  }
+
+  private postConfig(): void {
+    const config = vscode.workspace.getConfiguration("gitWorkBench");
+    this.post({
+      type: "config",
+      language: config.get<string>("language", "auto"),
+      updateCheckFrequency: this.updateFrequency(),
+      showRemoteBranches: config.get<boolean>("showRemoteBranches", true),
+    });
+  }
+
+  private async loadSettings(): Promise<void> {
+    try {
+      const backend = await this.ensureBackend();
+      this.post({ type: "settings", settings: await backend.settings() });
+    } catch (error) {
+      this.post({ type: "settings", settings: null, error: describeError(error) });
+    }
+  }
+
+  private async setConfig(key: "language" | "updateCheckFrequency" | "showRemoteBranches",
+                          value: string | boolean): Promise<void> {
+    try {
+      await vscode.workspace.getConfiguration("gitWorkBench").update(key, value, vscode.ConfigurationTarget.Global);
+      this.postConfig();
+      this.post({ type: "operationDone" });
+    } catch (error) {
+      this.postError(error);
+    }
+  }
+
+  private async handleSettingsAction(message: SettingsAction): Promise<void> {
+    if (this.actionBusy) {
+      this.post({ type: "error", message: t("Another operation is in progress; please wait.") });
+      return;
+    }
+    this.actionBusy = true;
+    try {
+      const backend = await this.ensureBackend();
+      let notice: string;
+      switch (message.type) {
+        case "remoteAdd":
+          await backend.remoteAdd(message.name, message.url);
+          notice = t("Added remote {0}.", message.name);
+          break;
+        case "defaultRemote":
+          await backend.defaultRemote(message.name);
+          notice = t("Default push remote: {0}", message.name);
+          break;
+        case "fetchRemote":
+          await backend.fetchRemote(message.remote, message.prune ?? false);
+          notice = t("Fetched from {0}.", message.remote);
+          break;
+        case "setUpstream":
+          await backend.setUpstream({ remote: message.remote, branch: message.branch, expectedHead: message.expectedHead });
+          notice = t("Upstream set to {0}/{1}.", message.remote, message.branch);
+          break;
+        case "pushBranch":
+          await backend.pushBranch({
+            remote: message.remote, branch: message.branch, source: message.source,
+            setUpstream: message.setUpstream, expectedHead: message.expectedHead,
+          });
+          notice = t("Pushed {0} to {1}.", message.branch, message.remote);
+          break;
+        case "collaboratorsSave":
+          await backend.collaboratorsSave(message.collaborators);
+          notice = t("Collaborator settings saved.");
+          break;
+        case "identitySave":
+          await backend.identitySave(message.name, message.email);
+          notice = t("Commit identity saved.");
+          break;
+      }
+      await this.loadSettings();
+      await this.refresh();
+      this.post({ type: "workspaceChanged", resetCommit: false });
+      this.post({ type: "notice", message: notice });
+    } catch (error) {
+      this.postError(error);
+    } finally {
+      this.actionBusy = false;
+    }
   }
 
   private async ensureBackend(): Promise<BackendClient> {
@@ -682,6 +774,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     switch (message.type) {
       case "ready":
         this.startPolling();
+        this.postConfig();
         await this.refresh();
         return;
       case "refresh":
@@ -713,6 +806,25 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         return;
       case "openDesktop":
         await this.openDesktop();
+        return;
+      case "loadSettings":
+        await this.loadSettings();
+        return;
+      case "setConfig":
+        await this.setConfig(message.key, message.value);
+        return;
+      case "checkUpdates":
+        await this.checkUpdates(true);
+        this.post({ type: "operationDone" });
+        return;
+      case "remoteAdd":
+      case "defaultRemote":
+      case "fetchRemote":
+      case "setUpstream":
+      case "pushBranch":
+      case "collaboratorsSave":
+      case "identitySave":
+        await this.handleSettingsAction(message);
         return;
     }
   }

@@ -81,6 +81,56 @@ export interface LocalBranch {
   current: boolean;
 }
 
+export interface RemoteBranch {
+  name: string;
+  oid: string;
+  remote: string;
+}
+
+export interface RemoteEntry {
+  name: string;
+  fetchUrls: string[];
+  pushUrls: string[];
+  title: string;
+}
+
+export interface Upstream {
+  remote: string;
+  branch: string;
+}
+
+export interface AgentEntry {
+  id: string;
+  name: string;
+  email: string;
+  aliases: string[];
+  marker: string;
+  nameAliases: string[];
+}
+
+export interface CollaboratorsState {
+  mine: string[];
+  agents: AgentEntry[];
+}
+
+export interface IdentityState {
+  name: string;
+  email: string;
+}
+
+export interface SettingsState {
+  schemaVersion: number;
+  root: string;
+  name: string;
+  head: CommitActionHead;
+  remotes: RemoteEntry[];
+  remoteBranches: RemoteBranch[];
+  defaultRemote: string;
+  upstream: Upstream;
+  collaborators: CollaboratorsState;
+  identity: IdentityState;
+}
+
 export interface RoleOption {
   role: string;
   name: string;
@@ -96,6 +146,9 @@ export interface HistoryState {
   head: string;
   commits: HistoryCommit[];
   localBranches: LocalBranch[];
+  remoteBranches: RemoteBranch[];
+  remotes: RemoteEntry[];
+  upstream: Upstream;
   roleOptions: RoleOption[];
   graphWidth: number;
   more: boolean;
@@ -264,7 +317,24 @@ export type WebviewToHostMessage =
       oid: string;
       expectedHead: CommitActionHead;
     }
-  | { type: "openDesktop" };
+  | { type: "openDesktop" }
+  | { type: "loadSettings" }
+  | { type: "setConfig"; key: "language" | "updateCheckFrequency" | "showRemoteBranches"; value: string | boolean }
+  | { type: "checkUpdates" }
+  | { type: "remoteAdd"; name: string; url: string }
+  | { type: "defaultRemote"; name: string }
+  | { type: "fetchRemote"; remote: string; prune?: boolean }
+  | { type: "setUpstream"; remote: string; branch: string; expectedHead: CommitActionHead }
+  | {
+      type: "pushBranch";
+      remote: string;
+      branch: string;
+      source: string;
+      setUpstream: boolean;
+      expectedHead: CommitActionHead;
+    }
+  | { type: "collaboratorsSave"; collaborators: Record<string, unknown> }
+  | { type: "identitySave"; name: string; email: string };
 
 export type HostToWebviewMessage =
   | { type: "state"; state: TaskPanelState | null; error?: string }
@@ -275,5 +345,8 @@ export type HostToWebviewMessage =
   | { type: "history"; history: HistoryState | null; error?: string }
   | { type: "commitFiles"; oid: string; files: CommitFilesState | null; error?: string }
   | { type: "commitContext"; paths: string[]; context: CommitContextState | null; error?: string }
+  | { type: "settings"; settings: SettingsState | null; error?: string }
+  | { type: "config"; language: string; updateCheckFrequency: UpdateFrequency; showRemoteBranches: boolean }
+  | { type: "operationDone" }
   | { type: "committed"; result: CommitResult }
   | { type: "workspaceChanged"; resetCommit: boolean };

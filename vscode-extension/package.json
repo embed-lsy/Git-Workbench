@@ -100,6 +100,11 @@
             "%config.updateCheckFrequency.never%"
           ],
           "description": "%config.updateCheckFrequency.description%"
+        },
+        "gitWorkBench.showRemoteBranches": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.showRemoteBranches.description%"
         }
       }
     }

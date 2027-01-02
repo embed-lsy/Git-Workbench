@@ -10,7 +10,7 @@ from unittest.mock import patch
 from git_workbench.claims import ClaimStore
 from git_workbench.collaboration import Agent, Collaborators
 from git_workbench.gitrepo import Repository
-from git_workbench.serve import SidecarService, handle_request
+from git_workbench.serve import SCHEMA_VERSION, SidecarService, handle_request
 
 
 class SidecarFixture(unittest.TestCase):
@@ -74,7 +74,7 @@ class SidecarServiceTests(SidecarFixture):
         opened = self.request(service, "open", path=str(self.root))
         self.assertTrue(opened["ok"], opened)
         result = opened["result"]
-        self.assertEqual(result["schemaVersion"], 4)
+        self.assertEqual(result["schemaVersion"], SCHEMA_VERSION)
         self.assertEqual(result["name"], "project")
         self.assertEqual(len(result["tasks"]), 2)
         main_task = next(item for item in result["tasks"] if item["isMain"])
@@ -134,7 +134,7 @@ class SidecarServiceTests(SidecarFixture):
             cwd=str(project_root), check=True,
         )
         lines = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
-        self.assertEqual(lines[0], {"id": 1, "ok": True, "result": {"schemaVersion": 4}})
+        self.assertEqual(lines[0], {"id": 1, "ok": True, "result": {"schemaVersion": SCHEMA_VERSION}})
         self.assertEqual(lines[1]["result"]["name"], "project")
         self.assertEqual(lines[1]["result"]["tasks"][0]["branch"], "main")
 
@@ -159,7 +159,7 @@ class SidecarServiceTests(SidecarFixture):
         response = self.request(service, "history", limit=10)
         self.assertTrue(response["ok"], response)
         history = response["result"]
-        self.assertEqual(history["schemaVersion"], 4)
+        self.assertEqual(history["schemaVersion"], SCHEMA_VERSION)
         self.assertEqual(history["branch"], "main")
         self.assertFalse(history["detached"])
         head = self.git("rev-parse", "HEAD")
@@ -313,7 +313,7 @@ class SidecarServiceTests(SidecarFixture):
         context_response = self.request(service, "commit_context", paths=[])
         self.assertTrue(context_response["ok"], context_response)
         context = context_response["result"]
-        self.assertEqual(context["schemaVersion"], 4)
+        self.assertEqual(context["schemaVersion"], SCHEMA_VERSION)
         self.assertEqual(context["head"]["branch"], "main")
         base = context["head"]["oid"]
         self.assertEqual(context["operation"], "")
@@ -808,3 +808,103 @@ class SidecarServiceTests(SidecarFixture):
             self.assertTrue(cleared["ok"], cleared)
             after = RecentProjects(QSettings(str(settings_path), QSettings.Format.IniFormat)).collaborators_for(self.root)
             self.assertEqual(after.overrides, {})
+
+
+class RemoteSettingsTests(SidecarFixture):
+    def setUp(self):
+        super().setUp()
+        self.settings_path = self.workspace / "qt-settings.ini"
+        environment = patch.dict(os.environ, {"GIT_WORKBENCH_SETTINGS": str(self.settings_path)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.remote = self.workspace / "remote.git"
+        subprocess.run(
+            ["git", "init", "--bare", "-b", "main", str(self.remote)],
+            check=True, capture_output=True,
+        )
+        self.git("remote", "add", "origin", str(self.remote))
+        self.git("push", "-u", "origin", "main")
+
+    def service(self):
+        return SidecarService(
+            Repository.open(self.root),
+            profile_loader=lambda: Collaborators(agents=(Agent("codex", "Codex"),)),
+        )
+
+    def head(self):
+        return {"branch": self.git("symbolic-ref", "--short", "HEAD"), "oid": self.git("rev-parse", "HEAD")}
+
+    def test_settings_exposes_remotes_upstream_identity_and_collaborators(self):
+        result = self.request(self.service(), "settings")
+        self.assertTrue(result["ok"], result)
+        data = result["result"]
+        self.assertEqual(data["schemaVersion"], SCHEMA_VERSION)
+        self.assertEqual([entry["name"] for entry in data["remotes"]], ["origin"])
+        self.assertEqual([entry["name"] for entry in data["remoteBranches"]], ["origin/main"])
+        self.assertEqual(data["upstream"], {"remote": "origin", "branch": "main"})
+        self.assertEqual(data["defaultRemote"], "")
+        self.assertEqual(data["identity"], {"name": "Workbench Test", "email": "workbench@example.test"})
+        self.assertEqual([agent["name"] for agent in data["collaborators"]["agents"]], ["Codex"])
+
+    def test_history_includes_remote_branches_and_decorations(self):
+        result = self.request(self.service(), "history", limit=10)
+        self.assertTrue(result["ok"], result)
+        history = result["result"]
+        self.assertTrue(any(entry["name"] == "origin/main" for entry in history["remoteBranches"]))
+        self.assertTrue(any("origin/main" in commit["refs"] for commit in history["commits"]))
+
+    def test_remote_add_and_default_remote(self):
+        service = self.service()
+        second = self.workspace / "backup.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(second)], check=True, capture_output=True)
+        added = self.request(service, "remote_add", name="backup", url=str(second))
+        self.assertTrue(added["ok"], added)
+        self.assertEqual(added["result"]["name"], "backup")
+        self.assertEqual(
+            [entry["name"] for entry in self.request(service, "settings")["result"]["remotes"]],
+            ["backup", "origin"],
+        )
+        chosen = self.request(service, "default_remote", name="backup")
+        self.assertTrue(chosen["ok"], chosen)
+        self.assertEqual(self.request(service, "settings")["result"]["defaultRemote"], "backup")
+        invalid = self.request(service, "default_remote", name="missing")
+        self.assertFalse(invalid["ok"])
+
+    def test_collaborators_and_identity_save(self):
+        from PySide6.QtCore import QSettings
+        from git_workbench.recent_projects import RecentProjects
+
+        service = SidecarService(Repository.open(self.root))
+        oid = self.git("rev-parse", "HEAD")
+        classified = self.request(service, "classify_commit", oid=oid, role="mine")
+        self.assertTrue(classified["ok"], classified)
+        saved = self.request(service, "collaborators_save", collaborators={
+            "mine": ["me@example.test"],
+            "agents": [{"id": "helper", "name": "Helper", "email": "helper@example.test",
+                        "aliases": [], "marker": "", "nameAliases": []}],
+            "overrides": {},
+        })
+        self.assertTrue(saved["ok"], saved)
+        self.assertEqual(saved["result"]["collaborators"]["mine"], ["me@example.test"])
+        self.assertEqual([agent["id"] for agent in saved["result"]["collaborators"]["agents"]], ["helper"])
+        identity = self.request(service, "identity_save", name="Desk User", email="desk@example.test")
+        self.assertTrue(identity["ok"], identity)
+        self.assertEqual(self.git("config", "user.name"), "Desk User")
+        self.assertEqual(self.request(service, "settings")["result"]["identity"]["email"], "desk@example.test")
+        stored = QSettings(str(self.settings_path), QSettings.Format.IniFormat)
+        self.assertEqual(RecentProjects(stored).collaborators_for(self.root).overrides, {oid: "mine"})
+
+    def test_fetch_set_upstream_and_push(self):
+        service = self.service()
+        self.assertTrue(self.request(service, "fetch", remote="origin")["ok"])
+        expected = self.head()
+        upstream = self.request(service, "set_upstream", remote="origin", branch="main", expectedHead=expected)
+        self.assertTrue(upstream["ok"], upstream)
+        self.assertEqual(upstream["result"]["remote"], "origin")
+        self.write("driver.c", "pushed change")
+        self.commit("pushed change")
+        pushed = self.request(service, "push", remote="origin", branch="main",
+                              setUpstream=False, expectedHead=self.head())
+        self.assertTrue(pushed["ok"], pushed)
+        self.assertEqual(self.git_at(self.remote, "rev-parse", "main"), self.git("rev-parse", "HEAD"))
+

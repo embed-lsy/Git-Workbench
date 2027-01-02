@@ -254,6 +254,7 @@ class PushRequest:
     remote: Remote
     branch: str
     set_upstream: bool
+    source: str = ""
 
 
 @dataclass(frozen=True)
@@ -606,12 +607,33 @@ class Repository:
             purpose=tr("无法比较提交历史。"),
         ).code == 0
 
-    def _history(self, head: str | None, limit: int) -> tuple[Commit, ...]:
+    def _history(self, head: str | None, limit: int, *, remotes: bool = False) -> tuple[Commit, ...]:
+        decorations = ["--decorate-refs=HEAD", "--decorate-refs=refs/heads/*", "--decorate-refs=refs/tags/*"]
+        if remotes:
+            decorations.append("--decorate-refs=refs/remotes/*")
         return self._read_commits(
-            f"--max-count={limit}", "--branches", "--tags", "--decorate=short",
-            "--decorate-refs=HEAD", "--decorate-refs=refs/heads/*", "--decorate-refs=refs/tags/*",
+            f"--max-count={limit}", "--branches", "--tags", *(["--remotes"] if remotes else []),
+            "--decorate=short", *decorations,
             *([head] if head else []),
         )
+
+    def remote_branches(self) -> tuple[tuple[str, str, str], ...]:
+        """Return (short name, oid, remote name) for every remote-tracking branch."""
+        result = self._git(
+            "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", "refs/remotes",
+            purpose=tr("无法读取远程分支。"),
+        )
+        branches = []
+        for line in result.stdout.splitlines():
+            fields = line.split("\0")
+            if len(fields) < 3 or not fields[0].startswith("refs/remotes/"):
+                continue
+            ref, oid, symref = fields[0], fields[1], fields[2]
+            if symref:  # skip symbolic refs such as origin/HEAD
+                continue
+            name = ref.removeprefix("refs/remotes/")
+            branches.append((name, oid, name.partition("/")[0]))
+        return tuple(branches)
 
     def _read_commits(self, *args: str, input_data: bytes | None = None) -> tuple[Commit, ...]:
         entries = self._git(
@@ -748,6 +770,40 @@ class Repository:
         except GitFailure as error:
             raise GitFailure(str(error), _redact_remote_urls(error.details)) from error
 
+    def fetch_remote(self, name: str, *, prune: bool = False) -> GitResult:
+        name = name.strip()
+        remotes = {remote.name: remote for remote in self.remotes()}
+        if name not in remotes or not remotes[name].fetch_urls:
+            raise GitFailure(tr("远程 {0} 不存在或没有拉取地址。", name))
+        options = ["fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance"]
+        if prune:
+            options.append("--prune")
+        try:
+            result = self._git(
+                *options, "--", name, write=True, timeout=600,
+                purpose=tr("无法从 {0} 抓取。请查看操作详情。", name),
+            )
+        except GitFailure as error:
+            raise GitFailure(str(error), _redact_remote_urls(error.details)) from error
+        return replace(result, stdout=_redact_remote_urls(result.stdout), stderr=_redact_remote_urls(result.stderr))
+
+    def set_upstream(self, head: Head, remote: str, branch: str) -> None:
+        if not head.branch or not head.oid:
+            raise GitFailure(tr("请切换到已有提交的本地分支。"))
+        remote = remote.strip()
+        branch = branch.strip().removeprefix("refs/heads/")
+        if not remote or remote.startswith("-") or any(char.isspace() for char in remote):
+            raise GitFailure(tr("请选择有效的远程仓库。"))
+        if not branch or branch.startswith("-"):
+            raise GitFailure(tr("请输入有效的远程分支名。"))
+        if remote not in {entry.name for entry in self.remotes()}:
+            raise GitFailure(tr("远程 {0} 不存在，请刷新后重试。", remote))
+        self._normal(head, attached=True)
+        self._git(
+            "branch", f"--set-upstream-to={remote}/{branch}", head.branch,
+            write=True, purpose=tr("无法设置 {0} 的上游。", head.branch),
+        )
+
     def push_context(self, head: Head) -> PushContext:
         if not head.branch or not head.oid:
             raise GitFailure(tr("请切换到已有提交的本地分支。"))
@@ -770,14 +826,23 @@ class Repository:
             raise GitFailure(tr("请切换到已有提交的本地分支。"))
         if not branch or branch.startswith("-"):
             raise GitFailure(tr("请输入有效的远程分支名。"))
+        source_branch = (request.source or "").strip().removeprefix("refs/heads/") or head.branch
+        if not source_branch or source_branch.startswith("-"):
+            raise GitFailure(tr("请选择有效的本地分支。"))
         destination = f"refs/heads/{branch}"
         if branch != head.branch:
             self._git("check-ref-format", destination, purpose=tr("目标分支名不符合 Git 规则。"))
         if not any(entry.name == remote.name and entry.push_urls == remote.push_urls for entry in self.remotes()):
             raise GitFailure(tr("远程 {0} 的推送地址已变化，请重新确认。", remote.name))
         self._normal(head, attached=True)
+        source_oid = self._git(
+            "rev-parse", "--verify", f"refs/heads/{source_branch}^{{commit}}", allowed=(0, 128),
+            purpose=tr("无法读取本地分支。"),
+        ).stdout.strip()
+        if not source_oid:
+            raise GitFailure(tr("找不到本地分支 {0}。", source_branch))
         # Git needs a named source branch to set its upstream. A standalone push can pin the exact commit.
-        source = f"refs/heads/{head.branch}" if request.set_upstream else head.oid
+        source = f"refs/heads/{source_branch}" if request.set_upstream else source_oid
         tracking = ["--set-upstream"] if request.set_upstream else []
         try:
             result = self._git(

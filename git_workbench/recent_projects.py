@@ -100,7 +100,8 @@ class RecentProjects:
 
     def remember_remote(self, folder: str | Path, remote: str) -> bool:
         key = _settings_key(folder)
-        self._projects[key] = replace(self._projects[key], remote=remote)
+        entry = self._projects.get(key) or RecentProject(Path(os.path.abspath(folder)), 0)
+        self._projects[key] = replace(entry, remote=remote)
         if self.settings is not None:
             self.settings.setValue(f"projects/{key}/remote", remote)
         return self._sync()

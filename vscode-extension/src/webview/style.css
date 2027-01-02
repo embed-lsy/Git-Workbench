@@ -432,6 +432,14 @@ textarea:focus-visible {
   margin-top: 2px;
 }
 
+.modal-field {
+  margin-top: 10px;
+}
+
+.modal-field .modal-select {
+  margin-top: 4px;
+}
+
 .modal-select {
   display: block;
   width: 100%;
@@ -698,16 +706,58 @@ textarea:focus-visible {
 }
 
 .ref-badge {
+  display: inline-flex;
   flex: 0 1 auto;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
   max-width: 100%;
-  padding: 0 4px;
+  padding: 1px 8px 1px 6px;
   overflow: hidden;
-  border-radius: 2px;
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--vscode-textLink-foreground, #3794ff);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--vscode-foreground, #cccccc);
   font-family: var(--vscode-editor-font-family, monospace);
   font-size: 0.95em;
+  white-space: nowrap;
+}
+
+.ref-badge-icon {
+  display: inline-flex;
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
+.ref-badge-icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+.ref-badge-label {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.ref-badge.head,
+.ref-badge.local {
+  background: #57a3f8;
+  color: #0b1a2b;
+}
+
+.ref-badge.head {
+  font-weight: 600;
+}
+
+.ref-badge.remote {
+  background: #d55603;
+  color: #1a0c02;
+}
+
+.ref-badge.tag {
+  background: #efbf6d;
+  color: #2b1d05;
 }
 
 .commit-meta .meta-text {
@@ -975,4 +1025,76 @@ textarea:focus-visible {
   padding: 8px 12px;
   color: var(--vscode-descriptionForeground, #9da5ad);
   font-size: 0.9em;
+}
+
+.settings-body {
+  gap: 10px;
+}
+
+.settings-card {
+  padding: 10px 12px;
+  border: 1px solid var(--vscode-panel-border, var(--vscode-editorWidget-border, rgba(255, 255, 255, 0.16)));
+  border-radius: 4px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background, #252526));
+}
+
+.settings-card .section-header {
+  margin-bottom: 4px;
+}
+
+.settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.settings-row > .field-label {
+  min-width: 110px;
+  flex: 0 0 auto;
+}
+
+.settings-text,
+.settings-select {
+  flex: 1 1 130px;
+  min-width: 0;
+  margin-top: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--vscode-input-border, rgba(255, 255, 255, 0.16));
+  border-radius: 2px;
+  background: var(--vscode-input-background, #3c3c3c);
+  color: var(--vscode-input-foreground, #cccccc);
+  font: inherit;
+}
+
+.settings-text:focus-visible,
+.settings-select:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, #007fd4);
+  outline-offset: 1px;
+}
+
+.settings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.settings-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.9em;
+}
+
+.settings-item > .settings-text {
+  flex: 1 1 100px;
+}
+
+.settings-name {
+  min-width: 72px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-weight: 600;
 }

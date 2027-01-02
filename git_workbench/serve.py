@@ -40,7 +40,7 @@ from .worktrees import (
 
 
 from .i18n import tr
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _HISTORY_LIMIT_DEFAULT = 60
 _HISTORY_LIMIT_MAX = 200
 _MAX_DIFF_BYTES = 1_500_000
@@ -211,11 +211,54 @@ def _local_branches(repo: Repository, current: str | None) -> list[dict]:
     return branches
 
 
+def _remote_branches(repo: Repository) -> list[dict]:
+    return [
+        {"name": name, "oid": oid, "remote": remote}
+        for name, oid, remote in repo.remote_branches()
+    ]
+
+
+def _remote_entries(repo: Repository) -> list[dict]:
+    return [{
+        "name": remote.name,
+        "fetchUrls": list(remote.display_fetch_urls),
+        "pushUrls": list(remote.display_urls),
+        "title": remote.title,
+    } for remote in repo.remotes()]
+
+
+def _upstream_entry(repo: Repository, head: Head) -> dict:
+    if not head.branch or not head.oid:
+        return {"remote": "", "branch": ""}
+    try:
+        context = repo.push_context(head)
+    except GitFailure:
+        return {"remote": "", "branch": ""}
+    return {
+        "remote": context.upstream_remote,
+        "branch": context.upstream_ref.removeprefix("refs/heads/"),
+    }
+
+
+def _collaborators_entry(profile: Collaborators) -> dict:
+    return {
+        "mine": sorted(profile.mine),
+        "agents": [{
+            "id": agent.id,
+            "name": agent.name,
+            "email": agent.primary_email,
+            "aliases": sorted(agent.aliases),
+            "marker": agent.marker,
+            "nameAliases": sorted(agent.name_aliases),
+        } for agent in profile.agents],
+    }
+
+
 def history_payload(repo: Repository, profile: Collaborators, limit: int) -> dict:
     work = repo.state()
     head = work.head
     try:
-        commits = repo._history(head.oid if head.oid else None, limit + 1)
+        commits = repo._history(head.oid if head.oid else None, limit + 1, remotes=True)
     except GitFailure:
         if head.oid:
             raise
@@ -267,6 +310,9 @@ def history_payload(repo: Repository, profile: Collaborators, limit: int) -> dic
         "head": head.oid or "",
         "commits": items,
         "localBranches": _local_branches(repo, head.branch),
+        "remoteBranches": _remote_branches(repo),
+        "remotes": _remote_entries(repo),
+        "upstream": _upstream_entry(repo, head),
         "roleOptions": [{
             "role": role,
             "name": profile.role_name(role),
@@ -654,6 +700,111 @@ def classify_commit_payload(repo: Repository, profile: Collaborators, params: di
     }
 
 
+def settings_payload(repo: Repository, profile: Collaborators) -> dict:
+    from .recent_projects import RecentProjects
+
+    head = repo.state().head
+    name, email = repo.identity()
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "root": str(repo.root),
+        "name": repo.root.name or str(repo.root),
+        "head": {"branch": head.branch, "oid": head.oid or ""},
+        "remotes": _remote_entries(repo),
+        "remoteBranches": _remote_branches(repo),
+        "defaultRemote": RecentProjects(_profile_settings()).remote_for(repo.root),
+        "upstream": _upstream_entry(repo, head),
+        "collaborators": _collaborators_entry(profile),
+        "identity": {"name": name, "email": email},
+    }
+
+
+def remote_add_payload(repo: Repository, params: dict) -> dict:
+    name, url = params.get("name"), params.get("url")
+    if not isinstance(name, str) or not isinstance(url, str):
+        raise GitFailure(tr("请填写远程名称与地址。"))
+    result = repo.add_remote(name, url)
+    return {"schemaVersion": SCHEMA_VERSION, "name": name.strip(), "output": result.output}
+
+
+def default_remote_payload(repo: Repository, params: dict) -> dict:
+    from .recent_projects import RecentProjects
+
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise GitFailure(tr("请选择有效的远程仓库。"))
+    name = name.strip()
+    if name not in {entry.name for entry in repo.remotes()}:
+        raise GitFailure(tr("远程 {0} 不存在，请刷新后重试。", name))
+    if not RecentProjects(_profile_settings()).remember_remote(repo.root, name):
+        raise GitFailure(tr("无法保存默认推送目标。"))
+    return {"schemaVersion": SCHEMA_VERSION, "name": name}
+
+
+def push_payload(repo: Repository, params: dict) -> dict:
+    from .gitrepo import PushRequest
+
+    expected = _expected_head(params, tr("操作基线缺失，请刷新后重试。"))
+    remote_name, branch = params.get("remote"), params.get("branch")
+    source = params.get("source", "")
+    if not isinstance(remote_name, str) or not isinstance(branch, str) or not isinstance(source, str):
+        raise GitFailure(tr("请选择推送目标。"))
+    head = repo.state().head
+    if head != expected:
+        raise GitFailure(tr("当前分支或提交已变化，请刷新后重试。"))
+    context = repo.push_context(head)
+    remote = next((entry for entry in context.remotes if entry.name == remote_name.strip()), None)
+    if remote is None:
+        raise GitFailure(tr("远程 {0} 不可用于推送，请刷新后重试。", remote_name))
+    result = repo.push_branch(PushRequest(head, remote, branch, params.get("setUpstream") is True, source))
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "remote": remote.name,
+        "branch": branch,
+        "output": result.output,
+        "head": _head_payload(repo.state().head),
+    }
+
+
+def fetch_payload(repo: Repository, params: dict) -> dict:
+    name = params.get("remote")
+    if not isinstance(name, str) or not name.strip():
+        raise GitFailure(tr("请选择有效的远程仓库。"))
+    result = repo.fetch_remote(name, prune=params.get("prune") is True)
+    return {"schemaVersion": SCHEMA_VERSION, "remote": name.strip(), "output": result.output}
+
+
+def set_upstream_payload(repo: Repository, params: dict) -> dict:
+    expected = _expected_head(params, tr("操作基线缺失，请刷新后重试。"))
+    remote, branch = params.get("remote"), params.get("branch")
+    if not isinstance(remote, str) or not isinstance(branch, str):
+        raise GitFailure(tr("请选择有效的远程仓库与分支。"))
+    head = repo.state().head
+    if head != expected:
+        raise GitFailure(tr("当前分支或提交已变化，请刷新后重试。"))
+    repo.set_upstream(head, remote, branch)
+    return {"schemaVersion": SCHEMA_VERSION, "remote": remote.strip(), "branch": branch.strip()}
+
+
+def collaborators_save_payload(repo: Repository, profile: Collaborators, params: dict, save_profile) -> dict:
+    raw = params.get("collaborators")
+    if not isinstance(raw, dict):
+        raise ValueError(tr("协作者设置无效。"))
+    data = dict(raw)
+    data.setdefault("overrides", {})
+    updated = replace(Collaborators.decode(json.dumps(data, ensure_ascii=False)), overrides=dict(profile.overrides))
+    save_profile(updated)
+    return {"schemaVersion": SCHEMA_VERSION, "collaborators": _collaborators_entry(updated)}
+
+
+def identity_save_payload(repo: Repository, params: dict) -> dict:
+    name, email = params.get("name"), params.get("email")
+    if not isinstance(name, str) or not isinstance(email, str):
+        raise GitFailure(tr("请填写有效的提交姓名和邮箱。"))
+    repo.save_identity(name, email)
+    return {"schemaVersion": SCHEMA_VERSION, "identity": {"name": name.strip(), "email": email.strip()}}
+
+
 class SidecarService:
     def __init__(self, repo: Repository | None = None, profile_loader=None, profile_saver=None):
         self.repo = repo
@@ -726,6 +877,22 @@ class SidecarService:
             return branch_merge_payload(self._require_repo(), params)
         if method == "branch_delete":
             return branch_delete_payload(self._require_repo(), params)
+        if method == "settings":
+            return settings_payload(self._require_repo(), self._profile())
+        if method == "remote_add":
+            return remote_add_payload(self._require_repo(), params)
+        if method == "default_remote":
+            return default_remote_payload(self._require_repo(), params)
+        if method == "push":
+            return push_payload(self._require_repo(), params)
+        if method == "fetch":
+            return fetch_payload(self._require_repo(), params)
+        if method == "set_upstream":
+            return set_upstream_payload(self._require_repo(), params)
+        if method == "collaborators_save":
+            return collaborators_save_payload(self._require_repo(), self._profile(), params, self._save_profile)
+        if method == "identity_save":
+            return identity_save_payload(self._require_repo(), params)
         if method == "restore_plan":
             return restore_plan_payload(self._require_repo(), params)
         if method == "restore_commit":
