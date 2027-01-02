@@ -32,6 +32,7 @@ from .worktrees import (
     TaskSnapshot,
     TaskState,
     list_raw_worktrees,
+    metadata_for,
     task_commit_details,
     task_conflicts,
     task_states,
@@ -394,7 +395,7 @@ def commit_file_content_payload(repo: Repository, params: dict) -> dict:
     }
 
 
-def _change_payload(change) -> dict:
+def _change_payload(change, agent_id: str = "") -> dict:
     return {
         "path": change.path,
         "original": change.original,
@@ -402,6 +403,7 @@ def _change_payload(change) -> dict:
         "working": change.working,
         "conflicted": change.conflicted,
         "status": change_text(change),
+        "agentId": agent_id,
     }
 
 
@@ -420,6 +422,24 @@ def commit_context_payload(repo: Repository, profile: Collaborators, params: dic
     if not isinstance(raw_paths, list) or any(not isinstance(path, str) for path in raw_paths):
         raise ValueError(tr("路径列表无效。"))
     work = repo.state()
+    metadata = metadata_for(repo, repo.root)
+    worktree_agent = ""
+    if metadata is not None and metadata.agent_id:
+        worktree_agent = next(
+            (agent.id for agent in profile.agents if agent.id.casefold() == metadata.agent_id.casefold()),
+            metadata.agent_id,
+        )
+    owners: dict[str, str] = {}
+    if not worktree_agent:
+        active_claims, _invalidated = ClaimStore(repo, profile).validate_current(state=work)
+        owners = {claim.path: claim.agent_id for claim in active_claims}
+
+    def change_agent(change) -> str:
+        if worktree_agent:
+            return worktree_agent
+        agents = {owners[path] for path in change.paths if path in owners}
+        return next(iter(agents)) if len(agents) == 1 else ""
+
     by_path = {change.path: change for change in work.changes}
     requested = tuple(dict.fromkeys(raw_paths))
     selected = tuple(by_path[path] for path in requested if path in by_path)
@@ -439,7 +459,7 @@ def commit_context_payload(repo: Repository, profile: Collaborators, params: dic
         "name": repo.root.name or str(repo.root),
         "head": {"branch": work.head.branch, "oid": work.head.oid or ""},
         "operation": work.operation or "",
-        "changes": [_change_payload(change) for change in work.changes],
+        "changes": [_change_payload(change, change_agent(change)) for change in work.changes],
         "identities": {
             "mine": {"id": "me", "name": tr("我 · 本人提交"), "color": profile.role_color("mine")},
             "agents": [_agent_payload(profile, agent) for agent in profile.agents],

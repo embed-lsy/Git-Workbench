@@ -4,11 +4,18 @@
   "viewName": "Workbench",
   "command.refresh": "Git Workbench: Refresh",
   "command.openDesktop": "Git Workbench: Open Desktop Client",
+  "command.checkUpdates": "Git Workbench: Check for Updates",
   "config.language.description": "Language for extension messages and the sidebar. The manifest (settings and command titles) follows the IDE display language.",
   "config.language.auto": "Follow the IDE language",
   "config.language.en": "English",
   "config.language.zh": "Simplified Chinese",
   "config.backendCommand.description": "Command that starts the Python sidecar service. When empty, `git-workbench` on PATH is used, otherwise `python -m git_workbench.serve`. A full path such as `git-workbench serve` also works.",
   "config.pythonPath.description": "Python executable used when falling back to `python -m git_workbench.serve`.",
-  "config.desktopCommand.description": "Command that opens the desktop client. When empty, it looks for `GitWorkbench.exe` next to the sidecar executable, then on PATH, and finally falls back to `python -m git_workbench`. Extra arguments may be appended; the current repository path is added at the end."
+  "config.desktopCommand.description": "Command that opens the desktop client. When empty, it looks for `GitWorkbench.exe` next to the sidecar executable, then on PATH, and finally falls back to `python -m git_workbench`. Extra arguments may be appended; the current repository path is added at the end.",
+  "config.updateFeedUrl.description": "Optional release feed URL used by Check for Updates. It may be any GitHub/Gitee compatible `releases/latest` JSON endpoint. When empty, the built-in project release feeds are tried in order.",
+  "config.updateCheckFrequency.description": "How often to check for updates automatically. Manual checks remain available from the command palette (Git Workbench: Check for Updates).",
+  "config.updateCheckFrequency.daily": "Check once a day (default)",
+  "config.updateCheckFrequency.weekly": "Check once a week",
+  "config.updateCheckFrequency.monthly": "Check once a month",
+  "config.updateCheckFrequency.never": "Never check automatically"
 }

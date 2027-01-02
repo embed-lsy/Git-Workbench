@@ -11,11 +11,16 @@ import type {
   LocalBranch,
   TaskItem,
   TaskPanelState,
+  UpdateFrequency,
   WebviewToHostMessage,
 } from "./protocol";
+import { UPDATE_FREQUENCIES, checkForUpdates, isCheckDue } from "./updates";
 import { language as activeLanguage, t } from "./i18n";
 
-const TASK_POLL_INTERVAL_MS = 20_000;
+const TASK_POLL_INTERVAL_MS = 5_000;
+const UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000;
+const UPDATE_START_DELAY_MS = 1_500;
+const UPDATE_LAST_CHECK_KEY = "gitWorkBench.updateLastCheck";
 
 interface ActionOutcome {
   message: string;
@@ -56,13 +61,18 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
   private refreshing = false;
   private refreshQueued = false;
   private actionBusy = false;
+  private updateBusy = false;
   private refreshTimer?: NodeJS.Timeout;
   private pollTimer?: NodeJS.Timeout;
+  private updateStartTimer?: NodeJS.Timeout;
+  private updatePollTimer?: NodeJS.Timeout;
   private gitDisposables: vscode.Disposable[] = [];
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor(
     private readonly extensionUri: vscode.Uri,
+    private readonly version: string,
+    private readonly storage: vscode.Memento,
     private readonly output: vscode.OutputChannel,
     private readonly diffs: DiffContentProvider,
   ) {
@@ -70,9 +80,11 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration("gitWorkBench.language")) {
           this.post({ type: "language", language: activeLanguage() });
-          return;
         }
-        if (event.affectsConfiguration("gitWorkBench")) {
+        if (event.affectsConfiguration("gitWorkBench.updateCheckFrequency")) {
+          void this.autoCheckUpdates();
+        }
+        if (["backendCommand", "pythonPath", "desktopCommand"].some((key) => event.affectsConfiguration(`gitWorkBench.${key}`))) {
           this.resetBackend();
           this.post({ type: "state", state: null });
           void this.refresh();
@@ -86,7 +98,15 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         void this.attachGit();
         void this.refresh();
       }),
+      vscode.workspace.onDidSaveTextDocument(() => this.scheduleRefresh()),
     );
+    this.updateStartTimer = setTimeout(() => {
+      this.updateStartTimer = undefined;
+      void this.autoCheckUpdates();
+    }, UPDATE_START_DELAY_MS);
+    this.updatePollTimer = setInterval(() => {
+      void this.autoCheckUpdates();
+    }, UPDATE_POLL_INTERVAL_MS);
   }
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -96,6 +116,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, "dist", "webview")],
     };
     webviewView.webview.html = this.renderHtml(webviewView.webview);
+    this.startPolling();
     this.disposables.push(
       webviewView.webview.onDidReceiveMessage((message: WebviewToHostMessage) => {
         void this.handleMessage(message);
@@ -104,8 +125,6 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         if (webviewView.visible) {
           this.startPolling();
           void this.refresh();
-        } else {
-          this.stopPolling();
         }
       }),
       webviewView.onDidDispose(() => {
@@ -145,7 +164,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
 
   private startPolling(): void {
     this.stopPolling();
-    if (!this.view?.visible) {
+    if (!this.view) {
       return;
     }
     this.pollTimer = setInterval(() => {
@@ -161,7 +180,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
   }
 
   private scheduleRefresh(): void {
-    if (!this.view?.visible) {
+    if (!this.view) {
       return;
     }
     if (this.refreshTimer) {
@@ -578,6 +597,68 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     }
   }
 
+  private updateFrequency(): UpdateFrequency {
+    const value = vscode.workspace.getConfiguration("gitWorkBench").get<string>("updateCheckFrequency", "daily");
+    return UPDATE_FREQUENCIES.includes(value as UpdateFrequency) ? value as UpdateFrequency : "daily";
+  }
+
+  private async autoCheckUpdates(): Promise<void> {
+    if (this.updateBusy) {
+      return;
+    }
+    const frequency = this.updateFrequency();
+    if (frequency === "never") {
+      return;
+    }
+    const last = this.storage.get<number>(UPDATE_LAST_CHECK_KEY, 0) ?? 0;
+    if (!isCheckDue(last, frequency, Date.now())) {
+      return;
+    }
+    await this.checkUpdates(false, true);
+  }
+
+  async checkUpdates(notify = false, auto = false): Promise<void> {
+    if (this.updateBusy) {
+      return;
+    }
+    this.updateBusy = true;
+    try {
+      const config = vscode.workspace.getConfiguration("gitWorkBench");
+      const result = await checkForUpdates(this.version, config.get<string>("updateFeedUrl", ""));
+      if (notify || (auto && result.available)) {
+        if (result.available) {
+          const choice = await vscode.window.showInformationMessage(
+            t("New version {0} is available (current {1}).", result.latest, result.current),
+            t("Open release page"),
+          );
+          if (choice && result.url) {
+            await this.openUpdateUrl(result.url);
+          }
+        } else if (notify) {
+          void vscode.window.showInformationMessage(t("You are up to date ({0}).", result.current));
+        }
+      }
+    } catch (error) {
+      const message = t("Could not check for updates: {0}", describeError(error));
+      if (notify) {
+        void vscode.window.showErrorMessage(message);
+      } else if (auto) {
+        this.output.appendLine(message);
+      }
+    } finally {
+      this.updateBusy = false;
+      void this.storage.update(UPDATE_LAST_CHECK_KEY, Date.now());
+    }
+  }
+
+  private async openUpdateUrl(value: string): Promise<void> {
+    const target = vscode.Uri.parse(value);
+    if (target.scheme !== "http" && target.scheme !== "https") {
+      throw new Error(t("Invalid update information."));
+    }
+    await vscode.env.openExternal(target);
+  }
+
   async openDesktop(): Promise<void> {
     try {
       const root = workspaceRoot();
@@ -700,6 +781,14 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       clearTimeout(this.refreshTimer);
       this.refreshTimer = undefined;
     }
+    if (this.updateStartTimer) {
+      clearTimeout(this.updateStartTimer);
+      this.updateStartTimer = undefined;
+    }
+    if (this.updatePollTimer) {
+      clearInterval(this.updatePollTimer);
+      this.updatePollTimer = undefined;
+    }
     this.stopPolling();
     this.gitDisposables.forEach((item) => item.dispose());
     this.gitDisposables = [];
@@ -712,7 +801,8 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel(t("Git Workbench"));
   const diffs = new DiffContentProvider();
-  const provider = new WorkbenchProvider(context.extensionUri, output, diffs);
+  const version = String(context.extension.packageJSON.version ?? "0");
+  const provider = new WorkbenchProvider(context.extensionUri, version, context.globalState, output, diffs);
   context.subscriptions.push(
     output,
     diffs,
@@ -723,6 +813,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand("gitWorkBench.refresh", () => provider.refresh()),
     vscode.commands.registerCommand("gitWorkBench.openDesktop", () => provider.openDesktop()),
+    vscode.commands.registerCommand("gitWorkBench.checkUpdates", () => provider.checkUpdates(true)),
   );
   void provider.attachGit();
 }

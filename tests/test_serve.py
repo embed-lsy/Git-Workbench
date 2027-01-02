@@ -328,7 +328,7 @@ class SidecarServiceTests(SidecarFixture):
         self.assertEqual(context["attribution"]["error"], "")
         self.assertEqual(context["changes"], [{
             "path": "driver.c", "original": None, "staged": ".", "working": "M",
-            "conflicted": False, "status": "修改 · 未暂存",
+            "conflicted": False, "status": "修改 · 未暂存", "agentId": "",
         }])
 
         missing_identity = self.request(
@@ -416,6 +416,8 @@ class SidecarServiceTests(SidecarFixture):
         })
         self.assertEqual(context["attribution"]["error"], "")
         self.assertEqual(context["attribution"]["pending"], [{"agentId": "codex", "count": 1}])
+        change_agents = {item["path"]: item["agentId"] for item in context["changes"]}
+        self.assertEqual(change_agents, {"driver.c": "codex", "notes.txt": ""})
 
         wrong_me = self.request(
             service, "commit", paths=["driver.c"], message="claimed",

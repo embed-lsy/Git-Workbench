@@ -652,7 +652,10 @@ function renderTabs(): HTMLElement {
     tabButton.addEventListener("click", () => switchTab(tab));
     return tabButton;
   };
-  nav.append(makeTab("tasks", t("Tasks"), panel?.tasks.length), makeTab("commit", t("Commit")));
+  nav.append(
+    makeTab("tasks", t("Tasks"), panel?.tasks.length),
+    makeTab("commit", t("Commit")),
+  );
   return nav;
 }
 
@@ -888,18 +891,19 @@ function renderCommitForm(): HTMLElement {
     section.append(node);
   }
 
-  const header = el("div", "section-header");
+  const header = el("div", "section-header commit-changes-header");
   header.append(el("span", "section-title", t("Commit changes")));
   header.append(el("span", "count", String(ctx.changes.length)));
   if (contextLoading) {
     header.append(el("span", "mini-loading", t("Checking…")));
   }
+  const headerActions = el("div", "header-actions");
   const totalChanges = ctx.changes.length;
   const allSelected = totalChanges > 0
     && ctx.changes.every((change) => selectedPaths.has(change.path));
   const selectAll = button(
     allSelected ? t("Deselect all") : t("Select all"),
-    "btn ghost small section-action",
+    "btn ghost small",
     () => {
       if (allSelected) {
         selectedPaths = new Set<string>();
@@ -912,7 +916,66 @@ function renderCommitForm(): HTMLElement {
     commitBusy || totalChanges === 0,
   );
   selectAll.dataset.focusKey = "select-all";
-  header.append(selectAll);
+  headerActions.append(selectAll);
+
+  const claimedGroups = new Map<string, { id: string; name: string; paths: string[] }>();
+  ctx.identities.agents.forEach((agent) => {
+    const paths = ctx.changes
+      .filter((change) => change.agentId.toLowerCase() === agent.id.toLowerCase())
+      .map((change) => change.path);
+    if (paths.length > 0) {
+      claimedGroups.set(agent.id.toLowerCase(), { id: agent.id, name: agent.name, paths });
+    }
+  });
+  ctx.changes.forEach((change) => {
+    if (!change.agentId) {
+      return;
+    }
+    const key = change.agentId.toLowerCase();
+    if (claimedGroups.has(key)) {
+      return;
+    }
+    const paths = ctx.changes
+      .filter((item) => item.agentId.toLowerCase() === key)
+      .map((item) => item.path);
+    claimedGroups.set(key, { id: change.agentId, name: change.agentId, paths });
+  });
+  const unclaimedPaths = ctx.changes
+    .filter((change) => !change.agentId)
+    .map((change) => change.path);
+  const bulkGroups: { key: string; label: string; title: string; paths: string[] }[] = [];
+  claimedGroups.forEach((group) => {
+    bulkGroups.push({
+      key: group.id,
+      label: `${group.name} (${group.paths.length})`,
+      title: t("Select changes claimed by {0}", group.name),
+      paths: group.paths,
+    });
+  });
+  if (unclaimedPaths.length > 0) {
+    bulkGroups.push({
+      key: "__unregistered",
+      label: `${t("Unregistered")} (${unclaimedPaths.length})`,
+      title: t("Select unregistered changes"),
+      paths: unclaimedPaths,
+    });
+  }
+  if (bulkGroups.length > 1) {
+    bulkGroups.forEach((group) => {
+      const groupPaths = new Set(group.paths);
+      const groupSelected = selectedPaths.size === groupPaths.size
+        && group.paths.every((path) => selectedPaths.has(path));
+      const bulk = button(group.label, "btn ghost small", () => {
+        selectedPaths = groupSelected ? new Set<string>() : new Set(group.paths);
+        requestContext();
+        render();
+      }, commitBusy);
+      bulk.title = group.title;
+      bulk.dataset.focusKey = `bulk:${group.key}`;
+      headerActions.append(bulk);
+    });
+  }
+  header.append(headerActions);
   section.append(header);
 
   if (ctx.changes.length === 0) {

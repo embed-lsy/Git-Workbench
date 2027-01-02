@@ -4,11 +4,18 @@
   "viewName": "工作台",
   "command.refresh": "Git 工作台：刷新",
   "command.openDesktop": "Git 工作台：打开桌面客户端",
+  "command.checkUpdates": "Git 工作台：检查更新",
   "config.language.description": "扩展消息与侧栏界面使用的语言；清单内容（设置项与命令标题）跟随 IDE 的显示语言。",
   "config.language.auto": "跟随 IDE 语言",
   "config.language.en": "English",
   "config.language.zh": "简体中文",
   "config.backendCommand.description": "启动 Python 侧车服务的命令。留空时自动查找 PATH 中的 `git-workbench`，否则使用 `python -m git_workbench.serve`。也可填写完整路径，例如 `git-workbench serve`。",
   "config.pythonPath.description": "自动回退到 python -m git_workbench.serve 时使用的 Python 可执行文件。",
-  "config.desktopCommand.description": "打开桌面客户端的命令。留空时依次查找与侧车可执行文件同目录的 `GitWorkbench.exe`、PATH 中的 `GitWorkbench.exe`，最后回退到 `python -m git_workbench`。可在命令后追加参数，当前仓库路径会自动附加在末尾。"
+  "config.desktopCommand.description": "打开桌面客户端的命令。留空时依次查找与侧车可执行文件同目录的 `GitWorkbench.exe`、PATH 中的 `GitWorkbench.exe`，最后回退到 `python -m git_workbench`。可在命令后追加参数，当前仓库路径会自动附加在末尾。",
+  "config.updateFeedUrl.description": "「检查更新」使用的发布源地址，可填写任意 GitHub/Gitee 兼容的 `releases/latest` JSON 接口。留空时依次尝试项目内置的发布源。",
+  "config.updateCheckFrequency.description": "自动检查更新的频率；仍可从命令面板执行「Git 工作台：检查更新」手动检查。",
+  "config.updateCheckFrequency.daily": "每天自动检查一次（默认）",
+  "config.updateCheckFrequency.weekly": "每周自动检查一次",
+  "config.updateCheckFrequency.monthly": "每月自动检查一次",
+  "config.updateCheckFrequency.never": "从不自动检查"
 }

@@ -32,6 +32,16 @@ export interface TaskPanelState {
   tasks: TaskItem[];
 }
 
+export type UpdateFrequency = "daily" | "weekly" | "monthly" | "never";
+
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  available: boolean;
+  url: string;
+  notes: string;
+}
+
 export interface CommitEdge {
   left: number;
   right: number;
@@ -133,6 +143,7 @@ export interface ChangeItem {
   working: string;
   conflicted: boolean;
   status: string;
+  agentId: string;
 }
 
 export interface AgentIdentity {

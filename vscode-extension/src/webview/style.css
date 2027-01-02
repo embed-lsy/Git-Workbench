@@ -198,6 +198,19 @@ textarea:focus-visible {
   margin-left: auto;
 }
 
+.commit-changes-header {
+  flex-wrap: wrap;
+}
+
+.header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-left: auto;
+}
+
 .count {
   min-width: 18px;
   padding: 1px 5px;
