@@ -22,7 +22,9 @@ type SettingsAction = Extract<WebviewToHostMessage, {
     | "collaboratorsSave" | "identitySave";
 }>;
 
-const TASK_POLL_INTERVAL_MS = 5_000;
+const DEFAULT_REFRESH_INTERVAL_S = 15;
+const MIN_REFRESH_INTERVAL_S = 2;
+const MAX_REFRESH_INTERVAL_S = 600;
 const UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000;
 const UPDATE_START_DELAY_MS = 1_500;
 const UPDATE_LAST_CHECK_KEY = "gitWorkBench.updateLastCheck";
@@ -58,6 +60,24 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function clampRefreshInterval(seconds: number): number {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return 0;
+  }
+  return Math.min(MAX_REFRESH_INTERVAL_S, Math.max(MIN_REFRESH_INTERVAL_S, Math.round(seconds)));
+}
+
+function refreshIntervalMs(): number {
+  const seconds = vscode.workspace.getConfiguration("gitWorkBench")
+    .get<number>("refreshInterval", DEFAULT_REFRESH_INTERVAL_S);
+  return clampRefreshInterval(seconds) * 1000;
+}
+
+function pendingChangeCount(state: TaskPanelState | null): number {
+  const main = state?.tasks.find((task) => task.isMain);
+  return main?.changed ?? 0;
+}
+
 class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   private view?: vscode.WebviewView;
   private backend?: BackendClient;
@@ -89,7 +109,10 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         if (event.affectsConfiguration("gitWorkBench.updateCheckFrequency")) {
           void this.autoCheckUpdates();
         }
-        if (["language", "updateCheckFrequency", "showRemoteBranches"].some(
+        if (event.affectsConfiguration("gitWorkBench.refreshInterval")) {
+          this.startPolling();
+        }
+        if (["language", "updateCheckFrequency", "showRemoteBranches", "refreshInterval"].some(
           (key) => event.affectsConfiguration(`gitWorkBench.${key}`))) {
           this.postConfig();
         }
@@ -102,6 +125,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
         this.resetBackend();
         this.lastState = null;
+        this.updateBadge(null);
         this.gitDisposables.forEach((item) => item.dispose());
         this.gitDisposables = [];
         void this.attachGit();
@@ -173,12 +197,13 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
 
   private startPolling(): void {
     this.stopPolling();
-    if (!this.view) {
+    const interval = refreshIntervalMs();
+    if (!this.view || interval === 0) {
       return;
     }
     this.pollTimer = setInterval(() => {
       void this.refresh();
-    }, TASK_POLL_INTERVAL_MS);
+    }, interval);
   }
 
   private stopPolling(): void {
@@ -215,6 +240,16 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     this.post({ type: "error", message: describeError(error) });
   }
 
+  private updateBadge(state: TaskPanelState | null): void {
+    if (!this.view) {
+      return;
+    }
+    const count = pendingChangeCount(state);
+    this.view.badge = count > 0
+      ? { value: count, tooltip: t("{0} uncommitted changes", count) }
+      : undefined;
+  }
+
   private postConfig(): void {
     const config = vscode.workspace.getConfiguration("gitWorkBench");
     this.post({
@@ -222,6 +257,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       language: config.get<string>("language", "auto"),
       updateCheckFrequency: this.updateFrequency(),
       showRemoteBranches: config.get<boolean>("showRemoteBranches", true),
+      refreshInterval: clampRefreshInterval(config.get<number>("refreshInterval", DEFAULT_REFRESH_INTERVAL_S)),
     });
   }
 
@@ -234,10 +270,13 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     }
   }
 
-  private async setConfig(key: "language" | "updateCheckFrequency" | "showRemoteBranches",
-                          value: string | boolean): Promise<void> {
+  private async setConfig(key: "language" | "updateCheckFrequency" | "showRemoteBranches" | "refreshInterval",
+                          value: string | number | boolean): Promise<void> {
     try {
-      await vscode.workspace.getConfiguration("gitWorkBench").update(key, value, vscode.ConfigurationTarget.Global);
+      const next = key === "refreshInterval" && typeof value === "number"
+        ? clampRefreshInterval(value)
+        : value;
+      await vscode.workspace.getConfiguration("gitWorkBench").update(key, next, vscode.ConfigurationTarget.Global);
       this.postConfig();
       this.post({ type: "operationDone" });
     } catch (error) {
@@ -344,10 +383,12 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       const backend = await this.ensureBackend();
       const state = await backend.tasks();
       this.lastState = state;
+      this.updateBadge(state);
       this.post({ type: "state", state });
     } catch (error) {
       const root = workspaceRoot();
       const keepState = this.backendRoot && this.backendRoot === root ? this.lastState : null;
+      this.updateBadge(keepState);
       this.post({ type: "state", state: keepState, error: describeError(error) });
     } finally {
       this.post({ type: "busy", busy: false });

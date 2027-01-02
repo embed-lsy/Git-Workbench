@@ -5,11 +5,13 @@ export const ZH: Record<string, string> = {
   "\nRight-click to restore, manage branches or attribute": "\n右键可回退、操作分支或归类",
   " · {0} overlapping paths": " · {0} 个存在路径重叠",
   "(no commit message)": "（无提交说明）",
+  "2-600 seconds; 0 disables polling. Saving a file still refreshes immediately.": "2-600 秒；设为 0 关闭定时轮询，保存文件仍会立即刷新。",
   "A branch name cannot start with -": "分支名不能以 - 开头",
   "A {0} operation is in progress.": "当前处于 {0} 操作中。",
   "After switching to branch {0}, these claims stay on the original branch but are inactive; coming back re-checks the file contents.": "切换到分支 {0} 后，这些登记会保留在原分支但不生效；切回后会重新检查文件内容。",
   "Another commit operation is in progress; please wait.": "正在处理其他提交操作，请稍候。",
   "Assisted-by: {0} will be appended to the commit message. Author and committer still record your own Git identity.": "提交说明末尾会写入 Assisted-by: {0}。作者和提交者仍记录你本人的 Git 身份。",
+  "Auto refresh interval (seconds)": "自动刷新间隔（秒）",
   "Attribute commit {0}": "归类提交 {0}",
   "Attribute to…": "归类为…",
   "Attributed commit {0} to {1}": "已将提交 {0} 归类为 {1}",
@@ -236,6 +238,7 @@ export const ZH: Record<string, string> = {
   "Upstream branch": "上游分支",
   "Upstream set to {0}/{1}.": "上游已设为 {0}/{1}。",
   "{0} remote-tracking branches": "{0} 个远程跟踪分支",
+  "{0} uncommitted changes": "{0} 项未提交变更",
   "{0}{1}": "{0}{1}",
 };
 

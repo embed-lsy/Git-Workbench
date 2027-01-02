@@ -18,7 +18,7 @@
 - 非主工作树提供 **打开工作树**，用 IDE 的打开文件夹能力在新窗口打开该工作树目录。
 - 当前工作树正在发生 Git 冲突时显示状态提示。
 - 工作树目录缺失、任务读取错误和侧车失败都会显示错误提示。
-- 任务数据每 5 秒轮询刷新一次，保存文件时立即触发刷新，侧栏隐藏时继续轮询并在重新可见时立即刷新；内置 Git 仓库状态变化也会触发去抖刷新，也可以手动点击 **刷新**。
+- 任务数据按配置的间隔轮询刷新（默认 15 秒，可在 **设置 → 语言与显示 → 自动刷新间隔** 调整），保存文件时立即触发刷新，侧栏隐藏时继续轮询并在重新可见时立即刷新；内置 Git 仓库状态变化也会触发去抖刷新，也可以手动点击 **刷新**。工作区状态变化时，轮询会同步刷新提交页的 **提交更改** 列表，不需要手动点刷新。
 
 ### 提交页
 
@@ -50,11 +50,11 @@
 
 ### 更新检查与扩展设置
 
-- 所有扩展配置统一放在 IDE 的扩展设置页中管理：`gitWorkBench.language`、`gitWorkBench.backendCommand`、`gitWorkBench.pythonPath`、`gitWorkBench.desktopCommand`、`gitWorkBench.updateCheckFrequency`、`gitWorkBench.updateFeedUrl`；侧栏只保留 **任务** 和 **提交** 两个页签，不重复提供设置入口。
+- 所有扩展配置统一放在 IDE 的扩展设置页中管理：`gitWorkBench.language`、`gitWorkBench.backendCommand`、`gitWorkBench.pythonPath`、`gitWorkBench.desktopCommand`、`gitWorkBench.updateCheckFrequency`、`gitWorkBench.updateFeedUrl`、`gitWorkBench.showRemoteBranches`、`gitWorkBench.refreshInterval`；侧栏另有 **设置** 页集中管理常用项，改动后立即生效。
 - 默认每天自动检查一次更新，`gitWorkBench.updateCheckFrequency` 可选择 **每天**、**每周**、**每月** 或 **从不**；自动检查发现新版本时会弹出提示，失败时只写入输出日志。
 - 命令面板 **Git 工作台：检查更新** 和侧栏 **设置 → 更新检查 → 立即检查更新** 都可用于随时手动检查，在右下角提示已是最新、发现新版本或失败原因；发现新版本时可点击 **打开发布页** 跳转到浏览器。
 - 检查更新读取项目 GitHub / Gitee 的最新发布记录（`releases/latest`），`gitWorkBench.updateFeedUrl` 可填写任意 GitHub / Gitee 兼容的 `releases/latest` JSON 地址，用于镜像或内网发布源；留空时依次尝试内置发布源。检查只请求发布元数据，不发送仓库数据。
-- 任务页侧栏每 5 秒自动刷新任务状态，保存文件时立即刷新，并在侧栏隐藏时继续轮询，避免漏掉工作区或 worktree 的变更；点击 **刷新** 仍可立即读取最新状态。
+- `gitWorkBench.refreshInterval` 控制自动刷新间隔（秒，默认 15，可选 2-600）；设为 0 关闭定时轮询，但保存文件或内置 Git 状态变化仍会立即去抖刷新，点击 **刷新** 也可随时手动读取最新状态。间隔改动后定时器立即重启，无需重载窗口。
 
 ## 安装
 
@@ -81,12 +81,16 @@
 
 侧栏第三个标签 **设置** 把常用配置集中到扩展内，改动后立即生效：
 
-- **语言与显示**：界面语言（跟随 IDE / 简体中文 / English，也可在 IDE 设置中用 `gitWorkBench.language` 调整），以及是否在提交图中显示远程分支标签（`gitWorkBench.showRemoteBranches`）。
+- **语言与显示**：界面语言（跟随 IDE / 简体中文 / English，也可在 IDE 设置中用 `gitWorkBench.language` 调整）、是否在提交图中显示远程分支标签（`gitWorkBench.showRemoteBranches`），以及自动刷新间隔秒数（`gitWorkBench.refreshInterval`，默认 15，0 关闭定时轮询）。
 - **更新检查**：自动检查频率（`gitWorkBench.updateCheckFrequency`）和 **立即检查更新** 按钮（与命令面板 **Git 工作台：检查更新** 相同，发现新版本时打开发布页）。
 - **远程仓库**：列出已有远程及脱敏地址；选择默认推送目标（写入与桌面端共享的本机设置）、从指定远程抓取、设置当前分支的上游，以及添加远程（名称 + HTTPS/SSH 地址，写入仓库的 `.git/config`）。提交节点的右键菜单也提供 **推送分支…**（选本地分支、远程、目标分支，可勾选设为上游）、**设置上游…** 和 **从 … 抓取**。
 - **协作者与提交身份**：编辑本机共享的协作者名单（我的作者邮箱、Agent 名称与正式邮箱）和当前仓库的提交身份（`user.name` / `user.email`，写入 `.git/config`）。
 
 远程、默认推送目标、协作者名单和提交身份都与桌面端共用同一份配置，任一侧修改后另一侧立即可见；IDE 扩展设置只保存显示与行为偏好。设置项标题与命令标题仍由 IDE 显示语言决定。
+
+### 变更数量角标
+
+主工作区出现未提交变更时，**提交** 标签页与活动栏 **Git 工作台** 图标都显示变更数角标，悬停提示「N 项未提交变更」；工作区干净时角标清除。数量取自侧车任务数据中的主工作区变更数，与提交页 **提交更改** 列表同源（含未跟踪文件），随自动刷新更新。
 
 ### 界面语言
 

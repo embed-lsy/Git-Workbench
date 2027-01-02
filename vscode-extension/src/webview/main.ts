@@ -85,6 +85,8 @@ let tasksBusy = false;
 let activeTab: Tab = "tasks";
 let lastRoot: string | null = null;
 let lastMainHead: string | null = null;
+let lastWorkspaceSignature = "";
+let commitContextStale = false;
 let resetScroll = false;
 let noticeTimer: number | undefined;
 
@@ -119,6 +121,7 @@ let settingsError: string | null = null;
 let settingsBusy = false;
 let configLanguage = "auto";
 let configFrequency: "daily" | "weekly" | "monthly" | "never" = "daily";
+let configRefreshInterval = 15;
 let settingsDraft: SettingsDraft | null = null;
 let settingsDirty = false;
 
@@ -269,6 +272,20 @@ function resetCommitState(): void {
   dialogKind = null;
   dialogAgentId = null;
   lastMainHead = null;
+  lastWorkspaceSignature = "";
+  commitContextStale = false;
+}
+
+function workspaceSignature(state: TaskPanelState | null): string {
+  if (!state) {
+    return "";
+  }
+  return state.tasks.map((task) =>
+    `${task.key}:${task.head}:${task.changed}:${task.clean ? 1 : 0}:${task.conflict ? 1 : 0}`).join("|");
+}
+
+function pendingChangeCount(): number {
+  return panel?.tasks.find((task) => task.isMain)?.changed ?? 0;
 }
 
 function selectedPathList(): string[] {
@@ -284,6 +301,7 @@ function requestContext(): void {
   contextLoading = true;
   contextError = null;
   attributionReady = false;
+  commitContextStale = false;
   send({ type: "loadCommitContext", paths });
 }
 
@@ -808,7 +826,7 @@ function switchTab(tab: Tab): void {
     if (!history && !historyLoading) {
       requestHistory();
     }
-    if (!commitContext && !contextLoading) {
+    if ((commitContextStale || !commitContext) && !contextLoading) {
       requestContext();
     }
   }
@@ -867,7 +885,7 @@ function renderTabs(): HTMLElement {
   };
   nav.append(
     makeTab("tasks", t("Tasks"), panel?.tasks.length),
-    makeTab("commit", t("Commit")),
+    makeTab("commit", t("Commit"), pendingChangeCount() || undefined),
     makeTab("settings", t("Settings")),
   );
   return nav;
@@ -1638,6 +1656,26 @@ function renderAppearanceCard(): HTMLElement {
   });
   toggleRow.append(toggle, el("span", "", t("Show remote branch labels in the commit graph")));
   card.append(settingsRow(toggleRow));
+  const intervalInput = el("input", "modal-select settings-text");
+  intervalInput.type = "number";
+  intervalInput.min = "0";
+  intervalInput.max = "600";
+  intervalInput.step = "1";
+  intervalInput.value = String(configRefreshInterval);
+  intervalInput.disabled = settingsBusy;
+  intervalInput.addEventListener("change", () => {
+    const seconds = Number(intervalInput.value);
+    if (!Number.isFinite(seconds) || seconds < 0 || seconds > 600) {
+      intervalInput.value = String(configRefreshInterval);
+      return;
+    }
+    settingsRun(() => send({ type: "setConfig", key: "refreshInterval", value: Math.round(seconds) }));
+  });
+  card.append(settingsRow(
+    el("span", "field-label", t("Auto refresh interval (seconds)")),
+    intervalInput,
+    el("span", "field-hint subtle", t("2-600 seconds; 0 disables polling. Saving a file still refreshes immediately.")),
+  ));
   return card;
 }
 
@@ -1919,6 +1957,7 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
       configLanguage = message.language;
       configFrequency = message.updateCheckFrequency;
       showRemoteBranches = message.showRemoteBranches;
+      configRefreshInterval = message.refreshInterval;
       render();
       break;
     }
@@ -1952,14 +1991,25 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
       if (panel) {
         const main = panel.tasks.find((task) => task.isMain);
         const head = main?.head ?? "";
-        const changed = lastMainHead !== null && head !== "" && head !== lastMainHead;
+        const headChanged = lastMainHead !== null && head !== "" && head !== lastMainHead;
         lastMainHead = head;
-        if (changed && activeTab === "commit") {
+        if (headChanged && activeTab === "commit") {
           requestHistory();
           requestContext();
         }
+        const signature = workspaceSignature(panel);
+        const workspaceChanged = lastWorkspaceSignature !== "" && signature !== lastWorkspaceSignature;
+        lastWorkspaceSignature = signature;
+        if (workspaceChanged && !headChanged) {
+          if (activeTab === "commit") {
+            requestContext();
+          } else {
+            commitContextStale = true;
+          }
+        }
       } else {
         lastMainHead = null;
+        lastWorkspaceSignature = "";
       }
       render();
       break;

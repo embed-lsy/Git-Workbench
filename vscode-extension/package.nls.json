@@ -15,6 +15,7 @@
   "config.updateFeedUrl.description": "Optional release feed URL used by Check for Updates. It may be any GitHub/Gitee compatible `releases/latest` JSON endpoint. When empty, the built-in project release feeds are tried in order.",
   "config.updateCheckFrequency.description": "How often to check for updates automatically. Manual checks are available from the Command Palette (Git Workbench: Check for Updates) and the Settings tab in the sidebar.",
   "config.showRemoteBranches.description": "Show remote-tracking branch labels in the commit graph, using a separate color from local branches.",
+  "config.refreshInterval.description": "Automatic refresh interval in seconds (2-600). Set to 0 to disable polling; saving a file or a built-in Git status change still refreshes immediately.",
   "config.updateCheckFrequency.daily": "Check once a day (default)",
   "config.updateCheckFrequency.weekly": "Check once a week",
   "config.updateCheckFrequency.monthly": "Check once a month",

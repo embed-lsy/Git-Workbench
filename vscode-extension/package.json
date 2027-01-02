@@ -105,6 +105,13 @@
           "type": "boolean",
           "default": true,
           "description": "%config.showRemoteBranches.description%"
+        },
+        "gitWorkBench.refreshInterval": {
+          "type": "number",
+          "default": 15,
+          "minimum": 0,
+          "maximum": 600,
+          "description": "%config.refreshInterval.description%"
         }
       }
     }

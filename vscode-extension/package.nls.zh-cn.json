@@ -15,6 +15,7 @@
   "config.updateFeedUrl.description": "「检查更新」使用的发布源地址，可填写任意 GitHub/Gitee 兼容的 `releases/latest` JSON 接口。留空时依次尝试项目内置的发布源。",
   "config.updateCheckFrequency.description": "自动检查更新的频率；仍可从命令面板（Git 工作台：检查更新）或侧栏「设置」页手动检查。",
   "config.showRemoteBranches.description": "在提交图中显示远程跟踪分支标签，并用与本地分支不同的颜色区分。",
+  "config.refreshInterval.description": "自动刷新间隔（秒，2-600）。设为 0 关闭定时轮询；保存文件或内置 Git 状态变化仍会立即刷新。",
   "config.updateCheckFrequency.daily": "每天自动检查一次（默认）",
   "config.updateCheckFrequency.weekly": "每周自动检查一次",
   "config.updateCheckFrequency.monthly": "每月自动检查一次",

@@ -319,7 +319,7 @@ export type WebviewToHostMessage =
     }
   | { type: "openDesktop" }
   | { type: "loadSettings" }
-  | { type: "setConfig"; key: "language" | "updateCheckFrequency" | "showRemoteBranches"; value: string | boolean }
+  | { type: "setConfig"; key: "language" | "updateCheckFrequency" | "showRemoteBranches" | "refreshInterval"; value: string | number | boolean }
   | { type: "checkUpdates" }
   | { type: "remoteAdd"; name: string; url: string }
   | { type: "defaultRemote"; name: string }
@@ -346,7 +346,7 @@ export type HostToWebviewMessage =
   | { type: "commitFiles"; oid: string; files: CommitFilesState | null; error?: string }
   | { type: "commitContext"; paths: string[]; context: CommitContextState | null; error?: string }
   | { type: "settings"; settings: SettingsState | null; error?: string }
-  | { type: "config"; language: string; updateCheckFrequency: UpdateFrequency; showRemoteBranches: boolean }
+  | { type: "config"; language: string; updateCheckFrequency: UpdateFrequency; showRemoteBranches: boolean; refreshInterval: number }
   | { type: "operationDone" }
   | { type: "committed"; result: CommitResult }
   | { type: "workspaceChanged"; resetCommit: boolean };
