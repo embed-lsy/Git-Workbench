@@ -149,6 +149,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     };
     webviewView.webview.html = this.renderHtml(webviewView.webview);
     this.startPolling();
+    this.updateBadge(this.lastState);
     this.disposables.push(
       webviewView.webview.onDidReceiveMessage((message: WebviewToHostMessage) => {
         void this.handleMessage(message);
@@ -244,9 +245,16 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       return;
     }
     const count = pendingChangeCount(state);
-    this.view.badge = count > 0
-      ? { value: count, tooltip: t("{0} uncommitted changes", count) }
-      : undefined;
+    if (count > 0) {
+      this.view.badge = { value: count, tooltip: t("{0} uncommitted changes", count) };
+      return;
+    }
+    // The WebviewView badge setter skips the RPC when old and new values are
+    // both undefined. After a reload the new view instance starts with an
+    // undefined badge while the activity bar still shows the old one, so a
+    // value change is needed before the clear reaches the host.
+    this.view.badge = { value: 0, tooltip: "" };
+    this.view.badge = undefined;
   }
 
   private postConfig(): void {
