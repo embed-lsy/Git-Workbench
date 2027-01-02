@@ -16,6 +16,7 @@ import type {
   RestoreResult,
   TaskPanelState,
 } from "./protocol";
+import { t } from "./i18n";
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -100,19 +101,19 @@ export class BackendClient {
 
   constructor(private readonly options: BackendOptions) {
     const [program, ...args] = resolveCommand(options);
-    options.log(`启动侧车：${program} ${args.join(" ")}（工作目录 ${options.repoRoot}）`);
+    options.log(t("Starting sidecar: {0} {1} (cwd {2})", program, args.join(" "), options.repoRoot));
     this.child = cp.spawn(program, args, {
       cwd: options.repoRoot,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
     });
-    this.child.on("error", (error) => this.failAll(new Error(`无法启动侧车服务：${error.message}`)));
+    this.child.on("error", (error) => this.failAll(new Error(t("Could not start the sidecar service: {0}", error.message))));
     this.child.on("exit", (code, signal) => {
       if (!this.closed) {
-        this.options.log(`侧车已退出（code=${code ?? "null"}, signal=${signal ?? "null"}）`);
+        this.options.log(t("Sidecar exited (code={0}, signal={1})", code ?? "null", signal ?? "null"));
       }
-      this.failAll(new Error("侧车服务已退出，请点击刷新重试。"));
+      this.failAll(new Error(t("The sidecar service exited; click Refresh to retry.")));
     });
     this.child.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf-8").trim();
@@ -137,7 +138,7 @@ export class BackendClient {
     try {
       response = JSON.parse(raw);
     } catch {
-      this.options.log(`无法解析侧车输出：${raw}`);
+      this.options.log(t("Could not parse sidecar output: {0}", raw));
       return;
     }
     if (typeof response.id !== "number") {
@@ -153,7 +154,7 @@ export class BackendClient {
       pending.resolve(response.result);
     } else {
       const details = response.details ? `\n${response.details}` : "";
-      pending.reject(new Error(`${response.error ?? "侧车操作失败"}${details}`));
+      pending.reject(new Error(t("{0}{1}", response.error ?? t("Sidecar operation failed"), details)));
     }
   }
 
@@ -168,13 +169,13 @@ export class BackendClient {
 
   request<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (!this.alive) {
-      return Promise.reject(new Error("侧车服务不可用，请点击刷新重试。"));
+      return Promise.reject(new Error(t("The sidecar service is unavailable; click Refresh to retry.")));
     }
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`侧车请求超时：${method}`));
+        reject(new Error(t("Sidecar request timed out: {0}", method)));
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
       const payload = JSON.stringify({ id, method, params });
@@ -185,7 +186,7 @@ export class BackendClient {
           if (pending) {
             clearTimeout(pending.timer);
             this.pending.delete(id);
-            pending.reject(new Error(`发送侧车请求失败：${error.message}`));
+            pending.reject(new Error(t("Could not send sidecar request: {0}", error.message)));
           }
         }
       });
@@ -264,7 +265,7 @@ export class BackendClient {
       return;
     }
     this.closed = true;
-    this.failAll(new Error("侧车服务已关闭。"));
+    this.failAll(new Error(t("The sidecar service has closed.")));
     this.child.stdin.end();
     this.child.kill();
   }

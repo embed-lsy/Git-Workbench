@@ -1,1 +1,1 @@
-"""Windows Git 工作台。"""
+"""Windows Git Workbench."""

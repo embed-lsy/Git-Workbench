@@ -4,6 +4,7 @@ from functools import lru_cache
 from io import BytesIO
 from math import exp, sin, tau
 
+from .i18n import tr
 try:
     import winsound
 except ImportError:
@@ -41,6 +42,6 @@ def _click_wave(action: str, volume: int) -> bytes:
 
 def play_action_sound(action: str, volume: int) -> None:
     if winsound is None:
-        raise RuntimeError("操作音效需要 Windows 音频输出。")
+        raise RuntimeError(tr("操作音效需要 Windows 音频输出。"))
     # In-memory playback is synchronous. The workbench calls this on its sound worker.
     winsound.PlaySound(_click_wave(action, volume), winsound.SND_MEMORY | winsound.SND_NODEFAULT)

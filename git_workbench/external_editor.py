@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+from .i18n import tr
 class ExternalEditorError(RuntimeError):
     pass
 
@@ -159,7 +160,7 @@ def split_command(template: str) -> tuple[str, ...]:
 def custom_command_arguments(template: str, file_path: Path, root: Path) -> list[str]:
     tokens = split_command(template)
     if not tokens:
-        raise ExternalEditorError("自定义命令不能为空。")
+        raise ExternalEditorError(tr("自定义命令不能为空。"))
     arguments = []
     has_file = False
     for token in tokens:
@@ -184,15 +185,15 @@ def launch(
     path = Path(file_path)
     project = Path(root)
     if not path.is_file():
-        raise ExternalEditorError(f"文件不存在：{path}")
+        raise ExternalEditorError(tr("文件不存在：{0}", path))
     if editor_id == "system":
         opener = start_file or getattr(os, "startfile", None)
         if opener is None:
-            raise ExternalEditorError("当前系统不支持用默认程序打开文件。")
+            raise ExternalEditorError(tr("当前系统不支持用默认程序打开文件。"))
         try:
             opener(str(path))
         except OSError as error:
-            raise ExternalEditorError(f"无法用默认程序打开文件：{error}") from error
+            raise ExternalEditorError(tr("无法用默认程序打开文件：{0}", error)) from error
         return
     if editor_id == "custom":
         arguments = custom_command_arguments(custom_template, path, project)
@@ -200,7 +201,7 @@ def launch(
         choices = detect_editors() if editors is None else editors
         editor = next((choice for choice in choices if choice.id == editor_id), None)
         if editor is None:
-            raise ExternalEditorError("找不到所选的外部编辑器。")
+            raise ExternalEditorError(tr("找不到所选的外部编辑器。"))
         arguments = [editor.executable, "--goto", f"{path}:1"] if editor.goto else [editor.executable, str(path)]
     try:
         spawn(
@@ -213,4 +214,4 @@ def launch(
             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
         )
     except OSError as error:
-        raise ExternalEditorError(f"无法启动外部编辑器：{error}") from error
+        raise ExternalEditorError(tr("无法启动外部编辑器：{0}", error)) from error

@@ -10,6 +10,7 @@ from typing import Callable, TypeVar
 from .gitrepo import GitFailure, Repository
 
 
+from .i18n import tr
 T = TypeVar("T")
 STATE_VERSION = 1
 
@@ -26,9 +27,9 @@ def common_git_dir(repo: Repository) -> Path:
     except FileNotFoundError:
         return git_dir.resolve()
     except (OSError, UnicodeError) as error:
-        raise GitFailure("无法读取仓库的本地 Git 信息目录。", str(error)) from error
+        raise GitFailure(tr("无法读取仓库的本地 Git 信息目录。"), str(error)) from error
     if not value:
-        raise GitFailure("仓库的 commondir 文件为空。")
+        raise GitFailure(tr("仓库的 commondir 文件为空。"))
     candidate = Path(value)
     if not candidate.is_absolute():
         candidate = git_dir / candidate

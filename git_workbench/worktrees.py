@@ -8,10 +8,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .collaboration import Agent, Collaborators
-from .gitrepo import GitFailure, Repository, WorkState, _revision_input, _run
+from .gitrepo import CleanupRefused, GitFailure, Repository, WorkState, _revision_input, _run
 from .local_state import common_git_dir, load_state, path_key, update_state
 
 
+from .i18n import tr
 @dataclass(frozen=True)
 class RawWorktree:
     path: Path
@@ -84,7 +85,7 @@ class TaskSnapshot:
 
 
 def list_raw_worktrees(repo: Repository) -> tuple[RawWorktree, ...]:
-    result = _run(repo.root, "worktree", "list", "--porcelain", "-z", purpose="无法读取仓库的 worktree 列表。")
+    result = _run(repo.root, "worktree", "list", "--porcelain", "-z", purpose=tr("无法读取仓库的 worktree 列表。"))
     rows: list[RawWorktree] = []
     values: dict[str, str] = {}
     flags: set[str] = set()
@@ -160,7 +161,7 @@ def read_worktree_views(repo: Repository) -> tuple[RawWorktree, ...]:
 def primary_root(repo: Repository) -> Path:
     rows = list_raw_worktrees(repo)
     if not rows:
-        raise GitFailure("仓库没有可用的工作区。")
+        raise GitFailure(tr("仓库没有可用的工作区。"))
     return rows[0].path
 
 
@@ -199,7 +200,7 @@ def _find_agent(profile: Collaborators, agent_id: str) -> Agent:
     wanted = agent_id.strip().casefold()
     agent = next((item for item in profile.agents if item.id.casefold() == wanted), None)
     if agent is None:
-        raise GitFailure(f"找不到 Agent：{agent_id or '未填写'}。")
+        raise GitFailure(tr("找不到 Agent：{0}。", agent_id or '未填写'))
     return agent
 
 
@@ -210,7 +211,7 @@ def _slug(value: str, fallback: str = "module") -> str:
 
 
 def _git_value(path: Path, *args: str) -> str:
-    return _run(path, *args, purpose="无法读取 worktree 状态。").stdout.strip()
+    return _run(path, *args, purpose=tr("无法读取 worktree 状态。")).stdout.strip()
 
 
 def create_worktree(repo: Repository, profile: Collaborators, agent_id: str, module: str,
@@ -218,16 +219,16 @@ def create_worktree(repo: Repository, profile: Collaborators, agent_id: str, mod
     agent = _find_agent(profile, agent_id)
     module = module.strip()
     if not module:
-        raise GitFailure("请填写模块名称。")
+        raise GitFailure(tr("请填写模块名称。"))
     rows = list_raw_worktrees(repo)
     if not rows or not rows[0].head:
-        raise GitFailure("请先在主工作区创建第一次提交。")
+        raise GitFailure(tr("请先在主工作区创建第一次提交。"))
     main = rows[0]
     active = {path_key(row.path) for row in rows}
     metadata = {key: value for key, value in metadata_map(repo).items() if key in active}
     for item in metadata.values():
         if item.agent_id.casefold() == agent.id.casefold() and item.module.casefold() == module.casefold():
-            raise GitFailure(f"「{agent.name}」已经有负责模块「{module}」的 worktree。")
+            raise GitFailure(tr("「{0}」已经有负责模块「{1}」的 worktree。", agent.name, module))
     if baseline:
         base_oid = _git_value(main.path, "rev-parse", "--verify", f"{baseline}^{{commit}}")
         baseline_ref = baseline if baseline.startswith("refs/heads/") else ""
@@ -244,7 +245,7 @@ def create_worktree(repo: Repository, profile: Collaborators, agent_id: str, mod
         branch = f"{branch_stem}-{suffix}"
         suffix += 1
     _run(main.path, "worktree", "add", "-b", branch, str(path), base_oid, write=True,
-         purpose=f"无法创建 worktree {path.name}。")
+         purpose=tr("无法创建 worktree {0}。", path.name))
     try:
         record = WorktreeMetadata(agent.id, module, branch, baseline_ref, base_oid, time.time_ns())
 
@@ -352,7 +353,7 @@ def task_commit_details(repo: Repository, states: tuple[TaskState, ...],
         try:
             output = _run(repo.root, "log", "--no-walk=unsorted", "--no-notes", "--no-show-signature",
                           "--format=%H%x00%s", "--stdin", "--", input_data=_revision_input(heads),
-                          purpose="无法读取任务最近提交。").stdout
+                          purpose=tr("无法读取任务最近提交。")).stdout
             for line in output.split("\n"):
                 oid, sep, subject = line.partition("\0")
                 if sep:
@@ -398,7 +399,7 @@ def task_conflicts(snapshots: tuple[TaskSnapshot, ...], states: tuple[TaskState,
             overlap = left_files & right_files
             if not overlap:
                 continue
-            label = lambda item: "主工作区" if item.is_main else (item.module or item.path.name)
+            label = lambda item: tr("主工作区") if item.is_main else (item.module or item.path.name)
             conflict_paths[left] |= overlap
             conflict_paths[right] |= overlap
             conflict_with[left].add(label(second))
@@ -426,21 +427,21 @@ def assign_worktree(repo: Repository, profile: Collaborators, path: str | Path, 
     rows = list_raw_worktrees(repo)
     raw = next((item for item in rows if path_key(item.path) == path_key(target)), None)
     if raw is None:
-        raise GitFailure("这个 worktree 已经不存在。")
+        raise GitFailure(tr("这个 worktree 已经不存在。"))
     if raw.is_main:
-        raise GitFailure("主工作区不能固定分配给一个 Agent。")
+        raise GitFailure(tr("主工作区不能固定分配给一个 Agent。"))
     agent = _find_agent(profile, agent_id)
     module = module.strip()
     if not module:
-        raise GitFailure("请填写模块名称。")
+        raise GitFailure(tr("请填写模块名称。"))
     old = metadata_map(repo).get(path_key(target))
     if old and old.agent_id and old.agent_id.casefold() != agent.id.casefold():
         state = Repository.open(target).state()
         if state.changes:
-            raise GitFailure("这个 worktree 还有未提交改动，不能改派给其他 Agent。")
+            raise GitFailure(tr("这个 worktree 还有未提交改动，不能改派给其他 Agent。"))
         ahead, _ = _ahead_behind(target, old.baseline_ref, old.baseline_oid, raw.head)
         if ahead:
-            raise GitFailure("这个 worktree 已经有新增提交，不能改派给其他 Agent。")
+            raise GitFailure(tr("这个 worktree 已经有新增提交，不能改派给其他 Agent。"))
     record = WorktreeMetadata(
         agent.id, module, raw.branch or (old.branch if old else ""),
         old.baseline_ref if old else "", old.baseline_oid if old else raw.head,
@@ -458,19 +459,19 @@ def cleanup_worktree(repo: Repository, path: str | Path, *, force: bool = False)
     rows = list_raw_worktrees(repo)
     raw = next((item for item in rows if path_key(item.path) == path_key(target)), None)
     if raw is None:
-        raise GitFailure("这个 worktree 已经不存在。")
+        raise GitFailure(tr("这个 worktree 已经不存在。"))
     if raw.is_main:
-        raise GitFailure("主工作区不能清理。")
+        raise GitFailure(tr("主工作区不能清理。"))
     state = Repository.open(target).state()
     if state.changes and not force:
-        raise GitFailure("worktree 还有未提交改动，拒绝清理。")
+        raise CleanupRefused(tr("worktree 还有未提交改动，拒绝清理。"))
     main = rows[0]
     merged = _run(main.path, "merge-base", "--is-ancestor", raw.head or "HEAD", main.head or "HEAD",
                   allowed=(0, 1, 128))
     if merged.code and not force:
-        raise GitFailure("分支尚未合并到主工作区，拒绝清理。")
+        raise CleanupRefused(tr("分支尚未合并到主工作区，拒绝清理。"))
     _run(main.path, "worktree", "remove", *(["--force"] if force else []), str(target), write=True,
-         purpose="无法清理 worktree。")
+         purpose=tr("无法清理 worktree。"))
     if raw.branch:
         _run(main.path, "branch", "-D" if force else "-d", "--", raw.branch, allowed=(0, 1, 128), write=True)
 

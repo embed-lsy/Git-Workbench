@@ -11,6 +11,7 @@ from .source_syntax import SourceSyntax
 from .widgets import DATA_ROLE, CodeView, label
 
 
+from .i18n import tr
 _PREVIEW_BYTES = 256 * 1024
 _DIRECTORY_ROLE = Qt.ItemDataRole.UserRole + 1
 
@@ -29,7 +30,7 @@ class FilesPage(QWidget):
         layout = QVBoxLayout(self.sidebar)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.location = label("未打开项目", "sidebarSection")
+        self.location = label(tr("未打开项目"), "sidebarSection")
         self.location.setContentsMargins(12, 7, 8, 7)
         self.location.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.location)
@@ -47,10 +48,10 @@ class FilesPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        self.filename = label("文件预览", "breadcrumb")
+        self.filename = label(tr("文件预览"), "breadcrumb")
         self.filename.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.filename)
-        self.empty_preview = label("在资源管理器中选择文件。", "editorHint")
+        self.empty_preview = label(tr("在资源管理器中选择文件。"), "editorHint")
         self.empty_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.empty_preview, 1)
         self.preview = CodeView(indent_guides=True)
@@ -69,14 +70,14 @@ class FilesPage(QWidget):
             self.tree.clear()
         self._root = None
         self._select_file(None)
-        self.location.setText((root.name or str(root)) if root else "未打开项目")
+        self.location.setText((root.name or str(root)) if root else tr("未打开项目"))
         self.location.setToolTip(str(root) if root else "")
         if root is None:
             return
         try:
             self._root = root.resolve(strict=True)
         except OSError:
-            self.location.setText("无法读取项目目录。")
+            self.location.setText(tr("无法读取项目目录。"))
             return
         self._read_directory(self._root, self.tree.invisibleRootItem())
 
@@ -109,7 +110,7 @@ class FilesPage(QWidget):
                     entries.append((entry.name, entry.is_dir(follow_symlinks=False)))
         except OSError:
             if path == self._root:
-                self.location.setText("无法读取项目目录。")
+                self.location.setText(tr("无法读取项目目录。"))
             return
 
         entries.sort(key=lambda info: (not info[1], info[0].casefold(), info[0]))
@@ -149,7 +150,7 @@ class FilesPage(QWidget):
 
     def _select_file(self, item):
         if not self._root or item is None:
-            self.filename.setText("文件预览")
+            self.filename.setText(tr("文件预览"))
             self.filename.setToolTip("")
             self.syntax.display("", "")
             self.preview.hide()
@@ -170,12 +171,12 @@ class FilesPage(QWidget):
             resolved = path.resolve(strict=True)
             if (any(part.casefold() == ".git" for part in resolved.relative_to(root).parts)
                     or not stat.S_ISREG(resolved.stat().st_mode)):
-                self.syntax.display("", "所选路径无法预览。")
+                self.syntax.display("", tr("所选路径无法预览。"))
                 return
             with resolved.open("rb") as file:
                 data = file.read(_PREVIEW_BYTES + 1)
         except (OSError, ValueError) as error:
-            self.syntax.display("", f"无法预览所选文件。\n{error}")
+            self.syntax.display("", tr("无法预览所选文件。\n{0}", error))
             return
 
         truncated = len(data) > _PREVIEW_BYTES
@@ -184,7 +185,7 @@ class FilesPage(QWidget):
         if data.startswith((b"\xff\xfe", b"\xfe\xff")):
             text = data.decode("utf-16", errors="replace")
         elif b"\0" in data:
-            text = "二进制文件无法以文本预览。"
+            text = tr("二进制文件无法以文本预览。")
             filename = ""
         else:
             for encoding in ("utf-8-sig", "gb18030"):
@@ -194,8 +195,8 @@ class FilesPage(QWidget):
                 except UnicodeDecodeError:
                     continue
             else:
-                text = "无法识别该文件的文本编码。"
+                text = tr("无法识别该文件的文本编码。")
                 filename = ""
         if truncated:
-            text += "\n\n[仅显示文件开头 256 KiB]"
+            text += tr("\n\n[仅显示文件开头 256 KiB]")
         self.syntax.display(filename, text)

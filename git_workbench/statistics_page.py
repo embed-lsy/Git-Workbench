@@ -10,6 +10,7 @@ from .motion import PageReveal
 from .widgets import button, label, panel, section_title
 
 
+from .i18n import tr
 def _compact_date(day):
     return f"{day.month}/{day.day}"
 
@@ -17,7 +18,7 @@ def _compact_date(day):
 def _long_week_range(first, last):
     if first == last:
         return first.isoformat()
-    return f"{first.isoformat()} 至 {last.isoformat()}"
+    return tr("{0} 至 {1}", first.isoformat(), last.isoformat())
 
 
 class CommitTrend(QWidget):
@@ -33,7 +34,7 @@ class CommitTrend(QWidget):
         self._ranges = {}
         self.setMinimumSize(180, 125)
         self.setMouseTracking(True)
-        self.setAccessibleName("每周提交趋势")
+        self.setAccessibleName(tr("每周提交趋势"))
 
     def set_weeks(self, weeks, roles=(), names=None, colors=None, start="", end=""):
         self.weeks = weeks
@@ -53,7 +54,7 @@ class CommitTrend(QWidget):
         largest = max((sum(map(len, groups.values())) for _, groups in self.weeks), default=0)
         if not largest:
             painter.setPen(QColor("#a7a7a7"))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "所选范围没有普通提交")
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, tr("所选范围没有普通提交"))
             return
         graph = QRectF(42, 9, self.width() - 54, self.height() - 46)
         scale = ((largest + 3) // 4) * 4
@@ -99,7 +100,7 @@ class CommitTrend(QWidget):
         caption = self.names.get(bar[1], bar[1]) if bar else ""
         if bar:
             first, last = self._ranges[bar[0]]
-            self.setToolTip(f"{_long_week_range(first, last)} 当周 · {caption} · {bar[2]} 次提交")
+            self.setToolTip(tr("{0} 当周 · {1} · {2} 次提交", _long_week_range(first, last), caption, bar[2]))
         else:
             self.setToolTip("")
         self.setCursor(Qt.CursorShape.PointingHandCursor if bar else Qt.CursorShape.ArrowCursor)
@@ -145,7 +146,7 @@ class CommitHeatmap(QAbstractScrollArea):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.viewport().setMouseTracking(True)
         self.viewport().setAutoFillBackground(False)
-        self.setAccessibleName("每周提交热力图")
+        self.setAccessibleName(tr("每周提交热力图"))
         self.setMinimumSize(280, 96)
         for bar in (self.horizontalScrollBar(), self.verticalScrollBar()):
             bar.valueChanged.connect(lambda _: self.viewport().update())
@@ -207,7 +208,7 @@ class CommitHeatmap(QAbstractScrollArea):
     def cell_tooltip(self, row, column):
         first, last = self._ranges[self.weeks[column][0]]
         name = self.names.get(self.roles[row], self.roles[row])
-        return f"{_long_week_range(first, last)} 当周 · {name} · {self.count_at(row, column)} 次提交"
+        return tr("{0} 当周 · {1} · {2} 次提交", _long_week_range(first, last), name, self.count_at(row, column))
 
     def cell_rect(self, row, column):
         """Cell geometry in content coordinates (before scroll offsets)."""
@@ -259,7 +260,7 @@ class CommitHeatmap(QAbstractScrollArea):
         metrics = painter.fontMetrics()
         if not self.weeks or not self.roles:
             painter.setPen(self._TEXT)
-            painter.drawText(view.rect(), Qt.AlignmentFlag.AlignCenter, "所选范围没有普通提交")
+            painter.drawText(view.rect(), Qt.AlignmentFlag.AlignCenter, tr("所选范围没有普通提交"))
             return
         label_w, _, _ = self._metrics()
         graph_h = max(0, view.height() - self._LEGEND_H)
@@ -313,8 +314,8 @@ class CommitHeatmap(QAbstractScrollArea):
         size = 11
         gap = 4
         swatches = len(self._LEVELS) + 1
-        text_less = "少"
-        text_more = "多"
+        text_less = tr("少")
+        text_more = tr("多")
         width = (metrics.horizontalAdvance(text_less) + metrics.horizontalAdvance(text_more)
                  + swatches * size + (swatches + 1) * gap)
         x = self.viewport().width() - width
@@ -356,9 +357,9 @@ class ActivityTable(QAbstractTableModel):
     def role_text(self, entry):
         text = " + ".join(self.names.get(role, role) for role in entry.roles)
         if entry.shared:
-            text += "（共同提交）"
+            text += tr("（共同提交）")
         if entry.unmarked:
-            text += "（未标记）"
+            text += tr("（未标记）")
         return text
 
     def rowCount(self, parent=QModelIndex()):
@@ -369,7 +370,7 @@ class ActivityTable(QAbstractTableModel):
 
     def headerData(self, section, orientation, role):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
-            return ("日期", "协作者", "提交", "变更文件")[section]
+            return (tr("日期"), tr("协作者"), tr("提交"), tr("变更文件"))[section]
         return None
 
     def data(self, index, role):
@@ -393,7 +394,9 @@ class ActivityTable(QAbstractTableModel):
         files = tuple(path for path in activity.files if not self.module or module_name(path) == self.module)
         if role == Qt.ItemDataRole.ToolTipRole:
             return "\n".join(files)
-        return "、".join(files[:3]) + (f" 等 {len(files)} 项" if len(files) > 3 else "") if files else "—"
+        if not files:
+            return "—"
+        return tr("、").join(files[:3]) + (tr(" 等 {0} 项", len(files)) if len(files) > 3 else "")
 
 
 class StatisticsPage(QWidget):
@@ -411,12 +414,12 @@ class StatisticsPage(QWidget):
         filters.setSpacing(8)
         self.period = QComboBox()
         for days in (7, 30, 90):
-            self.period.addItem(f"最近 {days} 天", days)
+            self.period.addItem(tr("最近 {0} 天", days), days)
         self.period.setCurrentIndex(1)
         self.branch = QComboBox()
         self.set_branches(())
-        filters.addRow("时间", self.period)
-        filters.addRow("分支", self.branch)
+        filters.addRow(tr("时间"), self.period)
+        filters.addRow(tr("分支"), self.branch)
         self.period.currentIndexChanged.connect(lambda _: self.filters_changed.emit())
         self.branch.currentIndexChanged.connect(lambda _: self.filters_changed.emit())
 
@@ -424,8 +427,8 @@ class StatisticsPage(QWidget):
         root.setContentsMargins(12, 10, 12, 9)
         root.setSpacing(8)
         header = QHBoxLayout()
-        header.addWidget(section_title("提交统计", "statistics"))
-        self.status = label("打开仓库后查看提交统计。", "quiet")
+        header.addWidget(section_title(tr("提交统计"), "statistics"))
+        self.status = label(tr("打开仓库后查看提交统计。"), "quiet")
         header.addWidget(self.status, 1)
         root.addLayout(header)
 
@@ -440,7 +443,7 @@ class StatisticsPage(QWidget):
         charts = self.charts
         charts.setChildrenCollapsible(False)
         trend_panel, content = panel(margins=(7, 5, 7, 5), spacing=3)
-        content.addWidget(section_title("每周提交趋势", "statistics"))
+        content.addWidget(section_title(tr("每周提交趋势"), "statistics"))
         self.trend = CommitTrend()
         self.trend.selected.connect(self._show_week)
         content.addWidget(self.trend, 1)
@@ -449,11 +452,11 @@ class StatisticsPage(QWidget):
         heatmap_panel, content = panel(margins=(7, 5, 7, 5), spacing=3)
         heatmap_header = QHBoxLayout()
         heatmap_header.setSpacing(6)
-        heatmap_header.addWidget(section_title("每周提交热力图", "statistics"), 1)
-        self.heatmap_mode = button("单色阶", self._toggle_heatmap_palette)
+        heatmap_header.addWidget(section_title(tr("每周提交热力图"), "statistics"), 1)
+        self.heatmap_mode = button(tr("单色阶"), self._toggle_heatmap_palette)
         self.heatmap_mode.setObjectName("toolbarButton")
         self.heatmap_mode.setCheckable(True)
-        self.heatmap_mode.setToolTip("在角色配色与单色阶之间切换，深浅刻度始终全表统一")
+        self.heatmap_mode.setToolTip(tr("在角色配色与单色阶之间切换，深浅刻度始终全表统一"))
         heatmap_header.addWidget(self.heatmap_mode)
         content.addLayout(heatmap_header)
         self.heatmap = CommitHeatmap()
@@ -470,9 +473,9 @@ class StatisticsPage(QWidget):
         change_grid.setColumnStretch(1, 1)
         change_grid.setRowStretch(1, 1)
         content.addLayout(change_grid, 1)
-        change_grid.addWidget(section_title("模块改动", "folder"), 0, 0)
+        change_grid.addWidget(section_title(tr("模块改动"), "folder"), 0, 0)
         self.modules = QListWidget()
-        self.modules.setAccessibleName("模块改动")
+        self.modules.setAccessibleName(tr("模块改动"))
         self.modules.setMaximumWidth(180)
         self.modules.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.modules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -480,14 +483,14 @@ class StatisticsPage(QWidget):
         change_grid.addWidget(self.modules, 1, 0)
 
         actions = QHBoxLayout()
-        self.detail_title = label("提交明细", "quiet")
+        self.detail_title = label(tr("提交明细"), "quiet")
         actions.addWidget(self.detail_title, 1)
-        self.unmarked_button = button("未标记", self._show_unmarked, icon_name="warning")
-        self.unmarked_button.setToolTip("只看没有 Assisted-by / 旧 Agent 标记或本地归类、且不是本人邮箱确认的普通提交")
-        self.merge_button = button("合并提交", self._show_merges, icon_name="merge")
-        self.reset_button = button("全部普通提交", self._show_all, icon_name="history")
-        self.export_button = button("导出报告…", self._request_export, icon_name="details")
-        self.export_button.setToolTip("导出审计报告（JSON 与 Markdown）")
+        self.unmarked_button = button(tr("未标记"), self._show_unmarked, icon_name="warning")
+        self.unmarked_button.setToolTip(tr("只看没有 Assisted-by / 旧 Agent 标记或本地归类、且不是本人邮箱确认的普通提交"))
+        self.merge_button = button(tr("合并提交"), self._show_merges, icon_name="merge")
+        self.reset_button = button(tr("全部普通提交"), self._show_all, icon_name="history")
+        self.export_button = button(tr("导出报告…"), self._request_export, icon_name="details")
+        self.export_button.setToolTip(tr("导出审计报告（JSON 与 Markdown）"))
         for control in (self.unmarked_button, self.merge_button, self.reset_button, self.export_button):
             control.setObjectName("toolbarButton")
             actions.addWidget(control)
@@ -508,14 +511,14 @@ class StatisticsPage(QWidget):
         body.addWidget(changes)
         body.setSizes([225, 320])
         root.addWidget(body, 1)
-        self.clear("打开仓库后查看提交统计。")
+        self.clear(tr("打开仓库后查看提交统计。"))
 
     def set_branches(self, branches):
         previous = self.branch.currentData()
         with QSignalBlocker(self.branch):
             self.branch.clear()
-            self.branch.addItem("全部本地分支", "")
-            self.branch.addItem("当前分支", ".")
+            self.branch.addItem(tr("全部本地分支"), "")
+            self.branch.addItem(tr("当前分支"), ".")
             for branch in branches:
                 self.branch.addItem(branch.name, branch.ref)
             self.branch.setCurrentIndex(max(0, self.branch.findData(previous)))
@@ -553,7 +556,7 @@ class StatisticsPage(QWidget):
         self.charts.setSizes([total - heatmap_width, heatmap_width])
 
     def _toggle_heatmap_palette(self, checked):
-        self.heatmap_mode.setText("角色色" if checked else "单色阶")
+        self.heatmap_mode.setText(tr("角色色") if checked else tr("单色阶"))
         self.heatmap.set_palette_mode("mono" if checked else "role")
 
     def _show_heatmap(self, weeks, roles, names, colors, start="", end=""):
@@ -588,11 +591,9 @@ class StatisticsPage(QWidget):
         self._set_roles(roles, names, colors)
         total = len(report.ordinary)
         ratio = round(report.unmarked * 100 / total) if total else 0
-        self.status.setText(f"共同改动 {report.shared_files} 个文件 · 未标记 {report.unmarked}（{ratio}%）")
+        self.status.setText(tr("共同改动 {0} 个文件 · 未标记 {1}（{2}%）", report.shared_files, report.unmarked, ratio))
         self.status.setToolTip(
-            "共同改动：所选日期、分支范围内，自己和 Agent 都改动过的路径数。\n"
-            "未标记：没有有效 Assisted-by 或旧 Agent 标记、也没有本地归类，且不是本人邮箱确认的普通提交；"
-            "比例按普通提交数计算。"
+            tr("共同改动：所选日期、分支范围内，自己和 Agent 都改动过的路径数。\n未标记：没有有效 Assisted-by 或旧 Agent 标记、也没有本地归类，且不是本人邮箱确认的普通提交；比例按普通提交数计算。")
         )
         for role in roles:
             self.numbers[role].setText(str(report.totals[role]))
@@ -608,27 +609,27 @@ class StatisticsPage(QWidget):
     def _show_entries(self, title, entries, module=""):
         if not module:
             self.modules.setCurrentRow(-1)
-        self.detail_title.setText(f"{title} · {len(entries)} 项")
+        self.detail_title.setText(tr("{0} · {1} 项", title, len(entries)))
         self.details_model.show_entries(entries, module)
 
     def _show_all(self):
-        self._show_entries("普通提交", self.report.ordinary if self.report else ())
+        self._show_entries(tr("普通提交"), self.report.ordinary if self.report else ())
         unmarked = self.report.unmarked if self.report else 0
         self.unmarked_button.setEnabled(bool(self.report and unmarked))
-        self.unmarked_button.setText(f"未标记 {unmarked}" if self.report else "未标记")
+        self.unmarked_button.setText(tr("未标记 {0}", unmarked) if self.report else tr("未标记"))
         self.merge_button.setEnabled(bool(self.report and self.report.merges))
-        self.merge_button.setText(f"合并提交 {len(self.report.merges)}" if self.report else "合并提交")
+        self.merge_button.setText(tr("合并提交 {0}", len(self.report.merges)) if self.report else tr("合并提交"))
         self.reset_button.setEnabled(bool(self.report))
         self.export_button.setEnabled(bool(self.report))
 
     def _show_unmarked(self):
         if self.report:
             entries = tuple(entry for entry in self.report.ordinary if entry.unmarked)
-            self._show_entries("未标记", entries)
+            self._show_entries(tr("未标记"), entries)
 
     def _show_merges(self):
         if self.report:
-            self._show_entries("合并提交", self.report.merges)
+            self._show_entries(tr("合并提交"), self.report.merges)
 
     def _request_export(self):
         if self.report:
@@ -646,7 +647,7 @@ class StatisticsPage(QWidget):
         groups = dict(self.report.weeks)[week]
         caption = self.details_model.names.get(role, role)
         first, last = week_bounds(week, self.report.start, self.report.end)
-        self._show_entries(f"{_long_week_range(first, last)} 当周 · {caption}", groups.get(role, ()))
+        self._show_entries(tr("{0} 当周 · {1}", _long_week_range(first, last), caption), groups.get(role, ()))
 
     def _module_selected(self, row):
         if not self.report or row < 0:

@@ -8,6 +8,7 @@ from .gitrepo import FileChange, GitFailure, Repository
 from .worktrees import metadata_for
 
 
+from .i18n import tr
 @dataclass(frozen=True)
 class CommitContext:
     agent: Agent | None = None
@@ -23,7 +24,7 @@ def commit_context(repo: Repository, profile: Collaborators,
         agent = next((item for item in profile.agents
                       if item.id.casefold() == metadata.agent_id.casefold()), None)
         if agent is None:
-            return CommitContext(error=f"worktree 所属 Agent「{metadata.agent_id}」已不在协作者名单中。")
+            return CommitContext(error=tr("worktree 所属 Agent「{0}」已不在协作者名单中。", metadata.agent_id))
         return CommitContext(agent=agent, automatic=True)
     store = ClaimStore(repo, profile)
     resolution = store.resolution(changes)
@@ -33,7 +34,7 @@ def commit_context(repo: Repository, profile: Collaborators,
         agent = next((item for item in profile.agents
                       if item.id.casefold() == resolution.agent_id.casefold()), None)
         if agent is None:
-            return CommitContext(error=f"登记指向的 Agent「{resolution.agent_id}」已不存在。")
+            return CommitContext(error=tr("登记指向的 Agent「{0}」已不存在。", resolution.agent_id))
         return CommitContext(agent=agent, automatic=True, pending=store.pending_summary())
     return CommitContext(pending=store.pending_summary())
 

@@ -15,6 +15,7 @@ from .widgets import button, label
 from .worktrees import TaskSnapshot
 
 
+from .i18n import tr
 class TaskPanel(QWidget):
     open_requested = Signal(str)
     new_requested = Signal()
@@ -35,14 +36,14 @@ class TaskPanel(QWidget):
         self.toggle = QToolButton()
         self.toggle.setCheckable(True)
         self.toggle.setChecked(True)
-        self.toggle.setText("▾ 任务与工作区")
+        self.toggle.setText(tr("▾ 任务与工作区"))
         self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.toggle.setStyleSheet("QToolButton { border: none; color: #cfcfcf; font-weight: 600; }")
         self.toggle.clicked.connect(self._toggle)
         header.addWidget(self.toggle, 1)
         self.add = button("", self.new_requested.emit, icon_name="plus")
-        self.add.setToolTip("新建 worktree")
-        self.add.setAccessibleName("新建 worktree")
+        self.add.setToolTip(tr("新建 worktree"))
+        self.add.setAccessibleName(tr("新建 worktree"))
         header.addWidget(self.add)
         layout.addLayout(header)
         self.body = QWidget()
@@ -64,14 +65,14 @@ class TaskPanel(QWidget):
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._menu)
         body_layout.addWidget(self.tree)
-        self.empty = label("打开仓库后显示主工作区和 worktree。", "quiet")
+        self.empty = label(tr("打开仓库后显示主工作区和 worktree。"), "quiet")
         self.empty.setWordWrap(True)
         body_layout.addWidget(self.empty)
         layout.addWidget(self.body)
 
     def _toggle(self):
         visible = self.toggle.isChecked()
-        self.toggle.setText(("▾" if visible else "▸") + " 任务与工作区")
+        self.toggle.setText(("▾" if visible else "▸") + tr(" 任务与工作区"))
         self.body.setVisible(visible)
 
     def set_tasks(self, snapshots: tuple[TaskSnapshot, ...], profile: Collaborators,
@@ -84,44 +85,44 @@ class TaskPanel(QWidget):
         agents = {agent.id.casefold(): agent.name for agent in profile.agents}
         for snapshot in snapshots:
             if snapshot.is_main:
-                title = "主工作区"
+                title = tr("主工作区")
             else:
-                owner = agents.get(snapshot.agent_id.casefold(), snapshot.agent_id or "未分配 Agent")
-                title = f"{owner} · {snapshot.module or '未分配模块'}"
+                owner = agents.get(snapshot.agent_id.casefold(), snapshot.agent_id or tr("未分配 Agent"))
+                title = tr("{0} · {1}", owner, snapshot.module or '未分配模块')
             status = []
             if snapshot.missing:
-                status.append("目录缺失")
+                status.append(tr("目录缺失"))
             elif snapshot.unresolved:
-                status.append("Git 冲突")
+                status.append(tr("Git 冲突"))
             elif snapshot.conflict:
-                status.append("路径冲突")
+                status.append(tr("路径冲突"))
             elif snapshot.loading:
-                status.append("正在读取准确信息…")
+                status.append(tr("正在读取准确信息…"))
             elif snapshot.error and not snapshot.head:
-                status.append("读取失败")
+                status.append(tr("读取失败"))
             elif snapshot.clean:
-                status.append("干净")
+                status.append(tr("干净"))
             else:
-                status.append(f"有改动 {snapshot.changed}")
+                status.append(tr("有改动 {0}", snapshot.changed))
             if not snapshot.is_main and not snapshot.missing:
                 if snapshot.ahead or snapshot.behind:
                     status.append(f"↑{snapshot.ahead} ↓{snapshot.behind}")
             if snapshot.pending:
                 total = sum(count for _, count in snapshot.pending)
-                status.append(f"待提交 {total}")
+                status.append(tr("待提交 {0}", total))
             item = QTreeWidgetItem([title, " · ".join(status)])
             item.setData(0, Qt.ItemDataRole.UserRole, snapshot.key)
             tooltip = [
-                f"路径：{snapshot.path}",
-                f"分支：{snapshot.branch or '游离 HEAD'}",
-                f"最近提交：{snapshot.latest or '无'}",
+                tr("路径：{0}", snapshot.path),
+                tr("分支：{0}", snapshot.branch or '游离 HEAD'),
+                tr("最近提交：{0}", snapshot.latest or '无'),
             ]
             if snapshot.pending:
                 detail = "，".join(f"{agents.get(agent.casefold(), agent)} {count}" for agent, count in snapshot.pending)
-                tooltip.append(f"待提交登记：{detail}")
+                tooltip.append(tr("待提交登记：{0}", detail))
             if snapshot.conflict_paths:
-                tooltip.append("冲突路径：" + "、".join(snapshot.conflict_paths))
-                tooltip.append("涉及：" + "、".join(snapshot.conflict_with))
+                tooltip.append(tr("{0}冲突路径：", '、'.join(snapshot.conflict_paths)))
+                tooltip.append(tr("{0}涉及：", '、'.join(snapshot.conflict_with)))
             if snapshot.error:
                 tooltip.append(snapshot.error)
             item.setToolTip(0, "\n".join(tooltip))
@@ -150,10 +151,10 @@ class TaskPanel(QWidget):
         if snapshot is None:
             return
         menu = QMenu(self)
-        opened = menu.addAction("打开工作区")
-        assign = menu.addAction("分配 / 改派 Agent…") if not snapshot.is_main else None
-        cleanup = menu.addAction("清理已合并 worktree…") if not snapshot.is_main else None
-        clear = menu.addAction("清除本分支登记…") if snapshot.is_main and snapshot.pending else None
+        opened = menu.addAction(tr("打开工作区"))
+        assign = menu.addAction(tr("分配 / 改派 Agent…")) if not snapshot.is_main else None
+        cleanup = menu.addAction(tr("清理已合并 worktree…")) if not snapshot.is_main else None
+        clear = menu.addAction(tr("清除本分支登记…")) if snapshot.is_main and snapshot.pending else None
         chosen = menu.exec(self.tree.viewport().mapToGlobal(position))
         if chosen is None:
             return

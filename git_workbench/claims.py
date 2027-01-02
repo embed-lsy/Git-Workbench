@@ -10,6 +10,7 @@ from .local_state import load_state, path_key, update_state
 from .worktrees import primary_root
 
 
+from .i18n import tr
 @dataclass(frozen=True)
 class Claim:
     path: str
@@ -56,9 +57,9 @@ def normalize_repo_path(repo: Repository, value: str | Path, base: str | Path | 
     try:
         relative = resolved.relative_to(root)
     except ValueError as error:
-        raise GitFailure(f"路径不在当前仓库内：{value}") from error
+        raise GitFailure(tr("路径不在当前仓库内：{0}", value)) from error
     if not relative.parts:
-        raise GitFailure("请填写具体文件路径，不能登记仓库根目录。")
+        raise GitFailure(tr("请填写具体文件路径，不能登记仓库根目录。"))
     return PurePosixPath(*relative.parts).as_posix()
 
 
@@ -66,7 +67,7 @@ def _file_state(path: Path) -> tuple[str, str]:
     if not path.exists():
         return "missing", ""
     if not path.is_file():
-        raise GitFailure(f"只能登记文件，不能登记目录：{path.name}")
+        raise GitFailure(tr("只能登记文件，不能登记目录：{0}", path.name))
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 128), b""):
@@ -83,25 +84,25 @@ class ClaimStore:
         wanted = agent_id.strip().casefold()
         agent = next((item for item in self.profile.agents if item.id.casefold() == wanted), None)
         if agent is None:
-            raise GitFailure(f"找不到 Agent：{agent_id or '未填写'}。")
+            raise GitFailure(tr("找不到 Agent：{0}。", agent_id or '未填写'))
         return agent
 
     def _current(self, state: WorkState | None = None) -> tuple[str, str, tuple[FileChange, ...]]:
         if state is None:
             state = self.repo.state()
         if not state.head.branch:
-            raise GitFailure("请先切换到本地任务分支，再登记文件。")
+            raise GitFailure(tr("请先切换到本地任务分支，再登记文件。"))
         return state.head.branch, path_key(self.repo.root), state.changes
 
     def _require_primary(self) -> None:
         if path_key(self.repo.root) != path_key(primary_root(self.repo)):
-            raise GitFailure("独立 worktree 会自动使用所属 Agent，不需要逐文件登记。")
+            raise GitFailure(tr("独立 worktree 会自动使用所属 Agent，不需要逐文件登记。"))
 
     def claim(self, agent_id: str, paths: list[str] | tuple[str, ...]) -> tuple[Claim, ...]:
         self._require_primary()
         agent = self._agent(agent_id)
         if not paths:
-            raise GitFailure("请至少填写一个要登记的文件路径。")
+            raise GitFailure(tr("请至少填写一个要登记的文件路径。"))
         branch, workspace, changes = self._current()
         changed_paths = {path for change in changes for path in change.paths}
         records: list[Claim] = []
@@ -109,7 +110,7 @@ class ClaimStore:
             relative = normalize_repo_path(self.repo, raw)
             kind, digest = _file_state(self.repo.root / relative)
             if kind == "missing" and relative not in changed_paths:
-                raise GitFailure(f"文件不存在，也不在当前改动中：{relative}")
+                raise GitFailure(tr("文件不存在，也不在当前改动中：{0}", relative))
             records.append(Claim(relative, agent.id, branch, kind, digest, workspace))
 
         def save(data: dict) -> None:
@@ -119,7 +120,7 @@ class ClaimStore:
                               if item.branch == branch and item.path == record.path
                               and item.workspace == workspace), None)
                 if owner is not None and owner.agent_id.casefold() != agent.id.casefold():
-                    raise GitFailure(f"{record.path} 已登记给 Agent {owner.agent_id}，请先清除原登记。")
+                    raise GitFailure(tr("{0} 已登记给 Agent {1}，请先清除原登记。", record.path, owner.agent_id))
                 claims = [item for item in claims
                           if not (item.branch == branch and item.path == record.path
                                   and item.workspace == workspace)]
@@ -150,7 +151,7 @@ class ClaimStore:
                     kept.append(item)
                     continue
                 if claim.path not in changed_paths:
-                    invalidated.append(f"{claim.path} 已没有待提交改动")
+                    invalidated.append(tr("{0} 已没有待提交改动", claim.path))
                     continue
                 try:
                     kind, digest = _file_state(self.repo.root / claim.path)
@@ -158,7 +159,7 @@ class ClaimStore:
                     invalidated.append(f"{claim.path}：{error}")
                     continue
                 if kind != claim.kind or digest != claim.sha256:
-                    invalidated.append(f"{claim.path} 的内容或状态已变化")
+                    invalidated.append(tr("{0} 的内容或状态已变化", claim.path))
                     continue
                 active.append(claim)
                 kept.append(item)
@@ -190,7 +191,7 @@ class ClaimStore:
             required = set(change.paths)
             claimed = required & owners.keys()
             if claimed and len(claimed) != len(required):
-                return ClaimResolution(error=f"{change.path} 只有部分路径有登记，不能自动归属。")
+                return ClaimResolution(error=tr("{0} 只有部分路径有登记，不能自动归属。", change.path))
             if not claimed:
                 unclaimed = True
                 continue
@@ -198,9 +199,9 @@ class ClaimStore:
         if not chosen:
             return ClaimResolution()
         if unclaimed:
-            return ClaimResolution(error="选中的文件混有未登记内容，请拆分提交或先清除相关登记。")
+            return ClaimResolution(error=tr("选中的文件混有未登记内容，请拆分提交或先清除相关登记。"))
         if len(chosen) != 1:
-            return ClaimResolution(error="选中的文件属于多个 Agent，请拆分提交。")
+            return ClaimResolution(error=tr("选中的文件属于多个 Agent，请拆分提交。"))
         return ClaimResolution(agent_id=next(iter(chosen)))
 
     def clear(self, paths: list[str] | tuple[str, ...] | None = None) -> int:

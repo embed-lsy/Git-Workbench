@@ -13,6 +13,7 @@ import type {
   TaskPanelState,
   WebviewToHostMessage,
 } from "./protocol";
+import { language as activeLanguage, t } from "./i18n";
 
 const TASK_POLL_INTERVAL_MS = 20_000;
 
@@ -67,6 +68,10 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
   ) {
     this.disposables.push(
       vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration("gitWorkBench.language")) {
+          this.post({ type: "language", language: activeLanguage() });
+          return;
+        }
         if (event.affectsConfiguration("gitWorkBench")) {
           this.resetBackend();
           this.post({ type: "state", state: null });
@@ -134,7 +139,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         this.gitDisposables.push(api.onDidOpenRepository(watch));
       }
     } catch (error) {
-      this.output.appendLine(`监听内置 Git 状态失败：${describeError(error)}`);
+      this.output.appendLine(t("Could not watch built-in Git status: {0}", describeError(error)));
     }
   }
 
@@ -185,7 +190,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
   private async ensureBackend(): Promise<BackendClient> {
     const root = workspaceRoot();
     if (!root) {
-      throw new Error("请先打开一个 Git 仓库文件夹。");
+      throw new Error(t("Open a Git repository folder first."));
     }
     if (this.backend && this.backend.alive && this.backendRoot === root) {
       return this.backend;
@@ -268,10 +273,10 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       const backend = await this.ensureBackend();
       const content = await backend.commitFileContent(oid, relativePath);
       if (content.before.binary || content.after.binary) {
-        throw new Error("二进制文件不支持文本对比。");
+        throw new Error(t("Binary files do not support text comparison."));
       }
       if (content.before.tooLarge || content.after.tooLarge) {
-        throw new Error("文件内容过大，无法在编辑器中展开对比。");
+        throw new Error(t("The file is too large to open as a diff in the editor."));
       }
       const before = content.before.exists ? content.before.text : "";
       const after = content.after.exists ? content.after.text : "";
@@ -304,7 +309,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       });
       this.post({ type: "committed", result });
       const label = result.identity.name ? `（${result.identity.name}）` : "";
-      this.post({ type: "notice", message: `已提交 ${result.head.oid.slice(0, 7)}${label}` });
+      this.post({ type: "notice", message: t("Committed {0}{1}", result.head.oid.slice(0, 7), label) });
       await this.refresh();
     } catch (error) {
       this.postError(error);
@@ -314,7 +319,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
   private async actionSnapshot(backend: BackendClient, expectedHead: CommitActionHead) {
     const snapshot = await backend.history(1);
     if (!expectedHead.oid || snapshot.head !== expectedHead.oid || (snapshot.branch || null) !== expectedHead.branch) {
-      throw new Error("当前分支或提交已变化，请刷新后重试。");
+      throw new Error(t("The current branch or commit has changed; refresh and retry."));
     }
     return snapshot;
   }
@@ -324,7 +329,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       return branches[0];
     }
     const picked = await vscode.window.showQuickPick(
-      branches.map((branch) => ({ label: branch.name, description: "本地分支", branch })),
+      branches.map((branch) => ({ label: branch.name, description: t("Local branch"), branch })),
       { title, placeHolder },
     );
     return picked?.branch ?? null;
@@ -341,47 +346,47 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       case "restore": {
         const plan = await backend.restorePlan({ oid: message.oid, expectedHead });
         if (plan.files.length === 0) {
-          return { message: `当前文件已与提交 ${short} 一致，无需回退`, resetCommit: false, refreshTasks: false };
+          return { message: t("The current files already match commit {0}; no restore needed", short), resetCommit: false, refreshTasks: false };
         }
         const listed = plan.files.slice(0, 30).map((file) => `${file.statusName}  ${file.path}`);
         if (plan.files.length > 30) {
-          listed.push(`… 其余 ${plan.files.length - 30} 个文件`);
+          listed.push(t("… and {0} more files", plan.files.length - 30));
         }
         const detail = [
-          `将工作区内容恢复为提交 ${short}（${plan.target.subject}），并新增一条恢复提交，不改写已有历史。`,
-          `以下 ${plan.files.length} 个文件将变动：`,
+          t("Restore working tree contents to commit {0} ({1}) and add a restore commit without rewriting existing history.", short, plan.target.subject),
+          t("The following {0} files will change:", plan.files.length),
           ...listed,
         ].join("\n");
         const choice = await vscode.window.showWarningMessage(
-          `回退工作区到提交 ${short}？`,
+          t("Restore the working tree to commit {0}?", short),
           { modal: true, detail },
-          "回退并创建恢复提交",
+          t("Restore and create a restore commit"),
         );
         if (!choice) {
           return null;
         }
         const result = await backend.restoreCommit({ oid: message.oid, expectedHead });
         if (!result.changed) {
-          return { message: `当前文件已与提交 ${short} 一致，无需回退`, resetCommit: false, refreshTasks: false };
+          return { message: t("The current files already match commit {0}; no restore needed", short), resetCommit: false, refreshTasks: false };
         }
         return {
-          message: `已回退到提交 ${short}，并创建恢复提交 ${result.head.oid.slice(0, 7)}`,
+          message: t("Restored to commit {0} and created restore commit {1}", short, result.head.oid.slice(0, 7)),
           resetCommit: true,
           refreshTasks: true,
         };
       }
       case "createBranch": {
         const name = await vscode.window.showInputBox({
-          title: "从此提交新建分支",
-          prompt: `基于提交 ${short} 创建分支`,
-          placeHolder: "例如 feature/driver",
+          title: t("Create branch from this commit"),
+          prompt: t("Create branch based on commit {0}", short),
+          placeHolder: t("e.g. feature/driver"),
           validateInput: (value) => {
             const trimmed = value.trim();
             if (!trimmed) {
-              return "请输入分支名";
+              return t("Enter a branch name");
             }
             if (trimmed.startsWith("-")) {
-              return "分支名不能以 - 开头";
+              return t("A branch name cannot start with -");
             }
             return undefined;
           },
@@ -391,18 +396,18 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         }
         const branchName = name.trim();
         const choice = await vscode.window.showInformationMessage(
-          `基于提交 ${short} 创建分支「${branchName}」？`,
+          t("Create branch \"{1}\" based on commit {0}?", short, branchName),
           {
             modal: true,
-            detail: "创建并切换会立即检出该提交的工作区内容；仅创建不会改动当前工作区和 HEAD。",
+            detail: t("Create and switch checks out this commit's working tree immediately; Create only leaves the current working tree and HEAD untouched."),
           },
-          "创建并切换",
-          "仅创建",
+          t("Create and switch"),
+          t("Create only"),
         );
         if (!choice) {
           return null;
         }
-        const switchBranch = choice === "创建并切换";
+        const switchBranch = choice === t("Create and switch");
         const result = await backend.createBranch({
           name: branchName,
           startOid: message.oid,
@@ -410,7 +415,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
           expectedHead,
         });
         return {
-          message: switchBranch ? `已创建并切换到分支 ${result.name}` : `已创建分支 ${result.name}`,
+          message: switchBranch ? t("Created and switched to branch {0}", result.name) : t("Created branch {0}", result.name),
           resetCommit: switchBranch,
           refreshTasks: true,
         };
@@ -418,9 +423,9 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       case "switchBranch": {
         const branches = snapshot.localBranches.filter((branch) => branch.oid === message.oid && !branch.current);
         if (branches.length === 0) {
-          throw new Error("该提交没有可切换的其他本地分支。");
+          throw new Error(t("This commit has no other local branch to switch to."));
         }
-        const branch = await this.chooseBranch(branches, "切换分支", "选择要切换到的本地分支");
+        const branch = await this.chooseBranch(branches, t("Switch branch"), t("Select the local branch to switch to"));
         if (!branch) {
           return null;
         }
@@ -428,12 +433,12 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         if (context.attribution.pending.length > 0) {
           const pending = context.attribution.pending.map((item) => `${item.agentId} ${item.count}`).join("、");
           const confirm = await vscode.window.showWarningMessage(
-            `当前分支还有 Agent 文件登记（${pending}）`,
+            t("The current branch still has Agent file claims ({0})", pending),
             {
               modal: true,
-              detail: `切换到分支 ${branch.name} 后，这些登记会保留在原分支但不生效；切回后会重新检查文件内容。`,
+              detail: t("After switching to branch {0}, these claims stay on the original branch but are inactive; coming back re-checks the file contents.", branch.name),
             },
-            "继续切换",
+            t("Switch anyway"),
           );
           if (!confirm) {
             return null;
@@ -441,95 +446,95 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         }
         const result = await backend.switchBranch({ name: branch.name, expectedHead });
         return {
-          message: `已切换到分支 ${result.head.branch ?? result.name}`,
+          message: t("Switched to branch {0}", result.head.branch ?? result.name),
           resetCommit: true,
           refreshTasks: true,
         };
       }
       case "mergeBranch": {
         if (!snapshot.branch || snapshot.detached) {
-          throw new Error("当前 HEAD 未指向分支，无法合并分支。");
+          throw new Error(t("HEAD is not on a branch; branches cannot be merged."));
         }
         const branches = snapshot.localBranches.filter((branch) => branch.oid === message.oid && !branch.current);
         if (branches.length === 0) {
-          throw new Error("该提交没有可合并到当前分支的其他本地分支。");
+          throw new Error(t("This commit has no other local branch to merge into the current branch."));
         }
-        const branch = await this.chooseBranch(branches, "合并分支", "选择要合并到当前分支的本地分支");
+        const branch = await this.chooseBranch(branches, t("Merge branch"), t("Select the local branch to merge into the current branch"));
         if (!branch) {
           return null;
         }
         const confirm = await vscode.window.showWarningMessage(
-          `将分支 ${branch.name} 合并到当前分支 ${snapshot.branch}？`,
+          t("Merge branch {0} into the current branch {1}?", branch.name, snapshot.branch),
           {
             modal: true,
-            detail: "合并前要求工作区干净。若发生冲突，请到 IDE 内置 Git 或桌面端处理冲突，或取消合并。",
+            detail: t("Merging requires a clean working tree. If conflicts occur, resolve them in the IDE's built-in Git or the desktop client, or abort the merge."),
           },
-          "合并",
+          t("Merge"),
         );
         if (!confirm) {
           return null;
         }
         const result = await backend.mergeBranch({ name: branch.name, expectedHead });
         return {
-          message: `已将分支 ${branch.name} 合并到 ${result.head.branch ?? snapshot.branch}`,
+          message: t("Merged branch {0} into {1}", branch.name, result.head.branch ?? snapshot.branch),
           resetCommit: true,
           refreshTasks: true,
         };
       }
       case "deleteBranch": {
         if (!snapshot.branch || snapshot.detached) {
-          throw new Error("当前 HEAD 未指向分支，无法删除本地分支。");
+          throw new Error(t("HEAD is not on a branch; local branches cannot be deleted."));
         }
         const branches = snapshot.localBranches.filter((branch) => branch.oid === message.oid && !branch.current);
         if (branches.length === 0) {
-          throw new Error("该提交没有可删除的其他本地分支。");
+          throw new Error(t("This commit has no other local branch to delete."));
         }
-        const branch = await this.chooseBranch(branches, "删除分支", "选择要删除的本地分支");
+        const branch = await this.chooseBranch(branches, t("Delete branch"), t("Select the local branch to delete"));
         if (!branch) {
           return null;
         }
         const confirm = await vscode.window.showWarningMessage(
-          `删除本地分支 ${branch.name}？`,
+          t("Delete local branch {0}?", branch.name),
           {
             modal: true,
-            detail: `仅删除已合并到当前分支 ${snapshot.branch} 的本地分支；未合并或正在其他 worktree 中检出的分支不会被删除。`,
+            detail: t("Only local branches merged into the current branch {0} are deleted; unmerged branches or branches checked out in another worktree are kept.", snapshot.branch),
           },
-          "删除分支",
+          t("Delete branch"),
         );
         if (!confirm) {
           return null;
         }
         const result = await backend.deleteBranch({ name: branch.name, expectedHead });
         return {
-          message: `已删除本地分支 ${result.name}`,
+          message: t("Deleted local branch {0}", result.name),
           resetCommit: false,
           refreshTasks: true,
         };
       }
       case "classify": {
         if (snapshot.roleOptions.length === 0) {
-          throw new Error("当前没有可用的归属角色。");
+          throw new Error(t("No attribution roles are available."));
         }
         const picked = await vscode.window.showQuickPick(
           snapshot.roleOptions.map((role) => ({
             label: role.name,
             description: role.role === "mine"
-              ? "本人提交"
+              ? t("Personal commit")
               : role.role.startsWith("agent:")
                 ? "Agent"
                 : role.role === "other"
-                  ? "其他"
-                  : "待归类",
+                  ? t("Other")
+                  : t("Pending attribution"),
             role,
           })),
-          { title: `归类提交 ${short}`, placeHolder: "选择该提交的归属" },
+          { title: t("Attribute commit {0}", short), placeHolder: t("Select the attribution of this commit") },
         );
         if (!picked) {
           return null;
         }
         const result = await backend.classifyCommit({ oid: message.oid, role: picked.role.role });
         return {
-          message: `已将提交 ${short} 归类为 ${result.roleName}`,
+          message: t("Attributed commit {0} to {1}", short, result.roleName),
           resetCommit: false,
           refreshTasks: false,
         };
@@ -537,7 +542,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       case "clearClassification": {
         await backend.classifyCommit({ oid: message.oid, role: "" });
         return {
-          message: `已清除提交 ${short} 的本机归类`,
+          message: t("Cleared the local attribution of commit {0}", short),
           resetCommit: false,
           refreshTasks: false,
         };
@@ -549,7 +554,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     message: Extract<WebviewToHostMessage, { type: "commitAction" }>,
   ): Promise<void> {
     if (this.actionBusy) {
-      this.post({ type: "error", message: "正在处理其他提交操作，请稍候。" });
+      this.post({ type: "error", message: t("Another commit operation is in progress; please wait.") });
       return;
     }
     this.actionBusy = true;
@@ -577,7 +582,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     try {
       const root = workspaceRoot();
       if (!root) {
-        throw new Error("请先打开一个 Git 仓库文件夹。");
+        throw new Error(t("Open a Git repository folder first."));
       }
       const config = vscode.workspace.getConfiguration("gitWorkBench");
       await launchDesktop({
@@ -586,7 +591,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
         backendCommand: config.get<string>("backendCommand", ""),
         pythonPath: config.get<string>("pythonPath", "python"),
       });
-      this.post({ type: "notice", message: "已启动 Git 工作台桌面客户端。" });
+      this.post({ type: "notice", message: t("Launched the Git Workbench desktop client.") });
     } catch (error) {
       this.postError(error);
     }
@@ -634,7 +639,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
   private requireTask(taskPath: string): TaskItem {
     const task = this.lastState?.tasks.find((item) => item.path === taskPath);
     if (!task) {
-      throw new Error("任务已不存在，请刷新后重试。");
+      throw new Error(t("The task no longer exists; refresh and retry."));
     }
     return task;
   }
@@ -643,12 +648,12 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     try {
       const task = this.requireTask(taskPath);
       if (task.missing) {
-        throw new Error("该工作树目录不存在。");
+        throw new Error(t("This worktree directory does not exist."));
       }
       const rootPath = path.resolve(task.path);
       const target = path.resolve(rootPath, relativePath);
       if (!isInside(rootPath, target)) {
-        throw new Error("文件路径超出该工作树范围。");
+        throw new Error(t("The file path is outside this worktree."));
       }
       await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(target));
     } catch (error) {
@@ -660,9 +665,9 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     try {
       const task = this.requireTask(taskPath);
       if (task.missing) {
-        throw new Error("该工作树目录不存在。");
+        throw new Error(t("This worktree directory does not exist."));
       }
-      // 与内置 Git 打开工作树的行为一致：在新窗口中打开该工作树目录。
+      // Like built-in Git "open worktree": open the worktree directory in a new window.
       await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(task.path), { forceNewWindow: true });
     } catch (error) {
       this.postError(error);
@@ -675,7 +680,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(base, "style.css"));
     const nonce = randomBytes(16).toString("base64");
     return `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="${activeLanguage() === "zh" ? "zh-CN" : "en"}">
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data:;">
@@ -684,6 +689,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
 </head>
 <body>
   <div id="app"></div>
+  <script nonce="${nonce}">window.__GIT_WORKBENCH_LANGUAGE__ = ${JSON.stringify(activeLanguage())};</script>
   <script nonce="${nonce}" type="module" src="${scriptUri}"></script>
 </body>
 </html>`;
@@ -704,7 +710,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-  const output = vscode.window.createOutputChannel("Git 工作台");
+  const output = vscode.window.createOutputChannel(t("Git Workbench"));
   const diffs = new DiffContentProvider();
   const provider = new WorkbenchProvider(context.extensionUri, output, diffs);
   context.subscriptions.push(
@@ -722,5 +728,5 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
-  // 资源由扩展上下文订阅统一释放。
+  // Resources are released by the extension context subscriptions.
 }

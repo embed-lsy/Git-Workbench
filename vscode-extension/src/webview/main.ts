@@ -1,4 +1,5 @@
 import "./style.css";
+import { translate, type Language } from "./messages";
 import type {
   ChangeItem,
   CommitAction,
@@ -14,6 +15,16 @@ import type {
   TaskPanelState,
   WebviewToHostMessage,
 } from "../protocol";
+
+declare global {
+  interface Window {
+    __GIT_WORKBENCH_LANGUAGE__?: Language;
+  }
+}
+
+function t(text: string, ...args: Array<string | number>): string {
+  return translate(window.__GIT_WORKBENCH_LANGUAGE__ ?? "en", text, ...args);
+}
 
 declare function acquireVsCodeApi(): {
   postMessage(message: WebviewToHostMessage): void;
@@ -124,7 +135,7 @@ function pathsKey(list: string[]): string {
 
 function taskLabel(task: TaskItem): string {
   if (task.isMain) {
-    return "主工作区";
+    return t("Main worktree");
   }
   return task.module || basename(task.path) || task.path;
 }
@@ -381,32 +392,32 @@ function dialogDetail(ctx: CommitContextState): { text: string; error: boolean }
   }
   if (forced) {
     return {
-      text: `已按文件登记或 worktree 归属自动使用「${forced.name}」，提交说明会写入 Assisted-by: ${forced.name}。作者仍是你本人。`,
+      text: t("Automatically used \"{0}\" from file claims or worktree assignment; the commit message will include Assisted-by: {1}. The author is still you.", forced.name, forced.name),
       error: false,
     };
   }
   if (dialogKind === "me" && hasTrailer) {
-    return { text: "提交说明已有 Agent 标记，与本人提交冲突。请清除该标记。", error: false };
+    return { text: t("The commit message has an Agent marker that conflicts with a personal commit. Remove it."), error: false };
   }
   if (ctx.identities.agents.length === 0) {
-    return { text: "可在「设置 → 协作者」添加 Agent。", error: false };
+    return { text: t("You can add an Agent under Settings → Collaborators."), error: false };
   }
   if (dialogKind === "agent" && agent === null) {
-    return { text: "请选择本次使用的 Agent。", error: false };
+    return { text: t("Select the Agent for this commit."), error: false };
   }
   if (conflict) {
-    return { text: "提交说明中已经包含其他或冲突的 Agent 标记，请修改后再提交。", error: false };
+    return { text: t("The commit message already contains another or conflicting Agent marker; edit it before committing."), error: false };
   }
   if (dialogKind === "agent" && agent !== null) {
     return {
-      text: `提交说明末尾会写入 Assisted-by: ${agent.name}。作者和提交者仍记录你本人的 Git 身份。`,
+      text: t("Assisted-by: {0} will be appended to the commit message. Author and committer still record your own Git identity.", agent.name),
       error: false,
     };
   }
   if (dialogKind === "me") {
-    return { text: "提交作者和提交者都记录你本人的 Git 身份。", error: false };
+    return { text: t("Both author and committer record your own Git identity."), error: false };
   }
-  return { text: "请选择这次提交的归属：本人，或一个 Agent。", error: false };
+  return { text: t("Choose the attribution for this commit: yourself or an Agent."), error: false };
 }
 
 function openCommitDialog(): void {
@@ -527,10 +538,10 @@ function renderContextMenu(state: ContextMenuState): HTMLElement | null {
   }
   const menu = el("div", "context-menu");
   menu.setAttribute("role", "menu");
-  menu.setAttribute("aria-label", "提交操作");
+  menu.setAttribute("aria-label", t("Commit actions"));
   menu.style.left = `${state.x}px`;
   menu.style.top = `${state.y}px`;
-  menu.append(el("div", "context-menu-title", `提交 ${commit.oid.slice(0, 7)}`));
+  menu.append(el("div", "context-menu-title", t("Commit {0}", commit.oid.slice(0, 7))));
 
   const addItem = (action: CommitAction, label: string, disabled = false, reason = "") => {
     const item = document.createElement("button");
@@ -551,28 +562,28 @@ function renderContextMenu(state: ContextMenuState): HTMLElement | null {
   const branches = history.localBranches.filter((branch) => branch.oid === commit.oid);
   const others = branches.filter((branch) => !branch.current);
   const currentBranch = history.branch && !history.detached ? history.branch : "";
-  const noBranchReason = branches.length === 0 ? "该提交没有本地分支" : "该提交只包含当前分支";
+  const noBranchReason = branches.length === 0 ? t("This commit has no local branches") : t("This commit only has the current branch");
 
-  addItem("restore", "回退到此提交…");
+  addItem("restore", t("Restore to this commit…"));
   addSeparator();
-  addItem("createBranch", "从此提交新建分支…");
-  addItem("switchBranch", "切换分支…", others.length === 0, others.length === 0 ? noBranchReason : "");
+  addItem("createBranch", t("Create branch from this commit…"));
+  addItem("switchBranch", t("Switch branch…"), others.length === 0, others.length === 0 ? noBranchReason : "");
   addItem(
     "mergeBranch",
-    "合并分支到当前分支…",
+    t("Merge branch into current branch…"),
     others.length === 0 || !currentBranch,
-    !currentBranch ? "当前 HEAD 未指向本地分支" : others.length === 0 ? noBranchReason : "",
+    !currentBranch ? t("Current HEAD is not on a local branch") : others.length === 0 ? noBranchReason : "",
   );
   addItem(
     "deleteBranch",
-    "删除分支…",
+    t("Delete branch…"),
     others.length === 0 || !currentBranch,
-    !currentBranch ? "当前 HEAD 未指向本地分支" : others.length === 0 ? noBranchReason : "",
+    !currentBranch ? t("Current HEAD is not on a local branch") : others.length === 0 ? noBranchReason : "",
   );
   addSeparator();
-  addItem("classify", commit.overridden ? "更改本机归类…" : "归类为…");
+  addItem("classify", commit.overridden ? t("Change local attribution…") : t("Attribute to…"));
   if (commit.overridden) {
-    addItem("clearClassification", "清除本机归类");
+    addItem("clearClassification", t("Clear local attribution"));
   }
   return menu;
 }
@@ -598,23 +609,24 @@ function switchTab(tab: Tab): void {
 function renderHeader(): HTMLElement {
   const header = el("header", "header");
   const title = el("div", "title-group");
-  title.append(el("div", "repo-name", panel?.name ?? "Git 工作台"));
-  let subtitle = "等待打开仓库";
+  title.append(el("div", "repo-name", panel?.name ?? t("Git Workbench")));
+  let subtitle = t("Waiting for a repository");
   if (panel) {
     const overlap = panel.tasks.filter((task) => task.conflictPaths.length > 0).length;
-    subtitle = `${panel.tasks.length} 个任务${overlap > 0 ? ` · ${overlap} 个存在路径重叠` : ""}`;
+    subtitle = t("{0} tasks{1}", panel.tasks.length,
+      overlap > 0 ? t(" · {0} overlapping paths", overlap) : "");
   }
   title.append(el("div", "subtitle", subtitle));
   header.append(title);
 
   const actions = el("div", "header-actions");
   const refreshing = tasksBusy || (activeTab === "commit" && (historyLoading || contextLoading));
-  actions.append(button(desktopBusy ? "打开中…" : "桌面端", "btn ghost", () => {
+  actions.append(button(desktopBusy ? t("Opening…") : t("Desktop"), "btn ghost", () => {
     desktopBusy = true;
     render();
     send({ type: "openDesktop" });
   }, desktopBusy));
-  actions.append(button(refreshing ? "刷新中…" : "刷新", "btn ghost", () => {
+  actions.append(button(refreshing ? t("Refreshing…") : t("Refresh"), "btn ghost", () => {
     send({ type: "refresh" });
     if (activeTab === "commit") {
       requestHistory();
@@ -640,7 +652,7 @@ function renderTabs(): HTMLElement {
     tabButton.addEventListener("click", () => switchTab(tab));
     return tabButton;
   };
-  nav.append(makeTab("tasks", "任务", panel?.tasks.length), makeTab("commit", "提交"));
+  nav.append(makeTab("tasks", t("Tasks"), panel?.tasks.length), makeTab("commit", t("Commit")));
   return nav;
 }
 
@@ -668,12 +680,12 @@ function renderOverlap(task: TaskItem): HTMLElement | null {
   }
   const block = el("div", "overlap");
   const others = task.conflictWith.join("、");
-  block.append(el("div", "overlap-title", `与 ${others} 修改了相同路径`));
+  block.append(el("div", "overlap-title", t("Changed the same paths as {0}", others)));
   const paths = el("div", "overlap-paths");
   task.conflictPaths.forEach((relativePath) => {
     const link = el("button", "path-link", relativePath);
     link.type = "button";
-    link.title = `在 ${taskLabel(task)} 中打开 ${relativePath}`;
+    link.title = t("Open {1} in {0}", taskLabel(task), relativePath);
     link.disabled = task.missing;
     link.addEventListener("click", () => {
       send({ type: "openFile", taskPath: task.path, relativePath });
@@ -696,13 +708,13 @@ function renderTask(task: TaskItem): HTMLElement {
   }
   const badges = el("div", "badges");
   if (task.missing) {
-    badges.append(el("span", "badge danger", "目录缺失"));
+    badges.append(el("span", "badge danger", t("Directory missing")));
   }
   if (task.unresolved) {
-    badges.append(el("span", "badge danger", "Git 冲突中"));
+    badges.append(el("span", "badge danger", t("Git conflicts")));
   }
   if (hasOverlap) {
-    badges.append(el("span", "badge conflict-badge", `${task.conflictPaths.length} 处路径重叠`));
+    badges.append(el("span", "badge conflict-badge", t("{0} path overlaps", task.conflictPaths.length)));
   }
   head.append(names);
   if (badges.childElementCount > 0) {
@@ -711,26 +723,26 @@ function renderTask(task: TaskItem): HTMLElement {
   card.append(head);
 
   const meta = el("div", "task-meta");
-  const branch = task.branch || "分离 HEAD";
-  const branchItem = el("span", "meta-item", `分支 ${branch}`);
+  const branch = task.branch || t("Detached HEAD");
+  const branchItem = el("span", "meta-item", t("Branch {0}", branch));
   if (task.head) {
     branchItem.title = `HEAD ${task.head}`;
   }
   meta.append(branchItem);
-  meta.append(el("span", "meta-item", task.changed > 0 ? `未提交 ${task.changed}` : "工作树干净"));
+  meta.append(el("span", "meta-item", task.changed > 0 ? t("Uncommitted: {0}", task.changed) : t("Working tree clean")));
   if (task.ahead || task.behind) {
     meta.append(el("span", "meta-item", `↑${task.ahead} ↓${task.behind}`));
   }
   const pending = pendingText(task);
   if (pending) {
-    const item = el("span", "meta-item", `待提交 ${pending}`);
-    item.title = "主工作区中已登记给 Agent、等待提交的文件数";
+    const item = el("span", "meta-item", t("Pending: {0}", pending));
+    item.title = t("Files claimed by an Agent in the main worktree, pending commit");
     meta.append(item);
   }
   card.append(meta);
 
   if (task.latest) {
-    const latest = el("div", "task-latest", `最近提交：${task.latest}`);
+    const latest = el("div", "task-latest", t("Latest commit: {0}", task.latest));
     latest.title = task.latest;
     card.append(latest);
   }
@@ -743,14 +755,14 @@ function renderTask(task: TaskItem): HTMLElement {
     card.append(overlap);
   }
   if (task.unresolved) {
-    card.append(el("div", "note error-note", "当前工作树存在 Git 冲突，请在内置 Git 或合并编辑器中处理。"));
+    card.append(el("div", "note error-note", t("The working tree has Git conflicts; resolve them in built-in Git or the merge editor.")));
   }
   if (task.error) {
     card.append(el("div", "note error-note", task.error));
   }
   if (!task.isMain) {
     const actions = el("div", "task-actions");
-    actions.append(button("打开工作树", "btn ghost", () => {
+    actions.append(button(t("Open worktree"), "btn ghost", () => {
       send({ type: "openWorktree", taskPath: task.path });
     }, task.missing || busyTasksOnly()));
     card.append(actions);
@@ -766,21 +778,21 @@ function renderTaskBody(): HTMLElement {
   const container = el("div", "body");
   if (!panel) {
     if (!error) {
-      container.append(el("div", "empty", "请在 Trae 或 VS Code 中打开一个 Git 仓库文件夹。"));
+      container.append(el("div", "empty", t("Open a Git repository folder in Trae or VS Code.")));
     }
     return container;
   }
   if (panel.tasks.length === 0) {
-    container.append(el("div", "empty", "没有可显示的工作树任务。"));
+    container.append(el("div", "empty", t("No worktree tasks to display.")));
     return container;
   }
   const header = el("div", "section-header");
-  header.append(el("span", "section-title", "工作树任务"), el("span", "count", String(panel.tasks.length)));
+  header.append(el("span", "section-title", t("Worktree tasks")), el("span", "count", String(panel.tasks.length)));
   container.append(header);
   const list = el("div", "tasks");
   panel.tasks.forEach((task) => list.append(renderTask(task)));
   container.append(list);
-  container.append(el("div", "hint", "单仓库日常操作请使用「提交」页；这里汇总多工作树任务和跨任务路径重叠。"));
+  container.append(el("div", "hint", t("Use the Commit page for everyday work in a single repository; this view summarizes multi-worktree tasks and cross-task path overlaps.")));
   return container;
 }
 
@@ -804,7 +816,7 @@ function renderChange(change: ChangeItem): HTMLElement {
   const pathLine = el("span", "change-path", change.path);
   body.append(pathLine);
   if (change.original && change.original !== change.path) {
-    body.append(el("span", "change-original", `原：${change.original}`));
+    body.append(el("span", "change-original", t("Original: {0}", change.original)));
   }
   body.append(el("span", `change-meta${change.conflicted ? " danger" : ""}`, change.status));
   label.append(input, body);
@@ -815,13 +827,13 @@ function renderCommitForm(): HTMLElement {
   const section = el("section", "panel-section commit-section");
   if (contextError) {
     const header = el("div", "section-header");
-    header.append(el("span", "section-title", "提交更改"));
+    header.append(el("span", "section-title", t("Commit changes")));
     if (contextLoading) {
-      header.append(el("span", "mini-loading", "检查中…"));
+      header.append(el("span", "mini-loading", t("Checking…")));
     }
     section.append(header);
     section.append(el("div", "note error-note", contextError));
-    section.append(button("重试", "btn ghost small", () => {
+    section.append(button(t("Retry"), "btn ghost small", () => {
       requestContext();
       render();
     }));
@@ -829,25 +841,25 @@ function renderCommitForm(): HTMLElement {
   }
   if (!commitContext) {
     const header = el("div", "section-header");
-    header.append(el("span", "section-title", "提交更改"));
-    header.append(el("span", "mini-loading", "读取中…"));
+    header.append(el("span", "section-title", t("Commit changes")));
+    header.append(el("span", "mini-loading", t("Loading…")));
     section.append(header);
-    section.append(el("div", "hint-inline", "正在读取工作区与身份配置…"));
+    section.append(el("div", "hint-inline", t("Reading working tree and identity configuration…")));
     return section;
   }
 
   const ctx = commitContext;
   if (ctx.operation) {
-    section.append(el("div", "note warn-note", `当前处于 ${ctx.operation} 操作中。`));
+    section.append(el("div", "note warn-note", t("A {0} operation is in progress.", ctx.operation)));
   }
 
-  const messageLabel = el("label", "field-label", "提交说明");
+  const messageLabel = el("label", "field-label", t("Commit message"));
   messageLabel.htmlFor = "commit-message";
   section.append(messageLabel);
   const textarea = el("textarea", "commit-message") as HTMLTextAreaElement;
   textarea.id = "commit-message";
   textarea.rows = 3;
-  textarea.placeholder = "简要说明本次改动";
+  textarea.placeholder = t("Briefly describe this change");
   textarea.value = commitMessage;
   textarea.readOnly = commitBusy;
   textarea.dataset.focusKey = "commit-message";
@@ -859,7 +871,7 @@ function renderCommitForm(): HTMLElement {
 
   const actions = el("div", "commit-actions");
   const selectedCount = selectedPathList().length;
-  const label = commitBusy ? "提交中…" : selectedCount > 0 ? `提交 ${selectedCount} 项…` : "提交…";
+  const label = commitBusy ? t("Committing changes…") : selectedCount > 0 ? t("Commit {0} items…", selectedCount) : t("Committing…");
   const submit = button(label, "btn primary", () => openCommitDialog(), !canOpenCommitDialog());
   submit.id = "commit-submit";
   actions.append(submit);
@@ -871,22 +883,22 @@ function renderCommitForm(): HTMLElement {
   const pending = ctx.attribution.pending;
   if (pending.length > 0) {
     const summary = pending.map((item) => `${item.agentId} ${item.count}`).join("、");
-    const node = el("div", "note", `主工作区待提交登记：${summary}`);
-    node.title = "主工作区中已登记给 Agent、尚未提交的文件数";
+    const node = el("div", "note", t("Main worktree pending claims: {0}", summary));
+    node.title = t("Files claimed by an Agent in the main worktree, waiting to be committed");
     section.append(node);
   }
 
   const header = el("div", "section-header");
-  header.append(el("span", "section-title", "提交更改"));
+  header.append(el("span", "section-title", t("Commit changes")));
   header.append(el("span", "count", String(ctx.changes.length)));
   if (contextLoading) {
-    header.append(el("span", "mini-loading", "检查中…"));
+    header.append(el("span", "mini-loading", t("Checking…")));
   }
   const totalChanges = ctx.changes.length;
   const allSelected = totalChanges > 0
     && ctx.changes.every((change) => selectedPaths.has(change.path));
   const selectAll = button(
-    allSelected ? "取消全选" : "全选",
+    allSelected ? t("Deselect all") : t("Select all"),
     "btn ghost small section-action",
     () => {
       if (allSelected) {
@@ -904,7 +916,7 @@ function renderCommitForm(): HTMLElement {
   section.append(header);
 
   if (ctx.changes.length === 0) {
-    section.append(el("div", "hint-inline", "工作区没有可提交的更改。"));
+    section.append(el("div", "hint-inline", t("There are no changes to commit in the working tree.")));
     return section;
   }
 
@@ -925,10 +937,10 @@ function renderCommitDialog(): HTMLElement {
   if (!ctx) {
     return backdrop;
   }
-  const title = el("div", "modal-title", "确认提交");
+  const title = el("div", "modal-title", t("Confirm commit"));
   title.id = "commit-dialog-title";
-  const branch = ctx.head.branch || "分离 HEAD";
-  const meta = el("div", "modal-meta", `${branch} · ${selectedPathList().length} 个文件`);
+  const branch = ctx.head.branch || t("Detached HEAD");
+  const meta = el("div", "modal-meta", t("{0} · {1} files", branch, selectedPathList().length));
   const choices = el("div", "modal-choices");
   const forced = ctx.attribution.forcedAgent;
   const locked = Boolean(forced);
@@ -964,7 +976,7 @@ function renderCommitDialog(): HTMLElement {
 
   if (dialogKind === "agent") {
     const field = el("div", "modal-agent-field");
-    const label = el("label", "field-label", "选择 Agent");
+    const label = el("label", "field-label", t("Select Agent"));
     label.htmlFor = "commit-dialog-agent";
     const select = document.createElement("select");
     select.className = "modal-select";
@@ -973,7 +985,7 @@ function renderCommitDialog(): HTMLElement {
     select.dataset.focusKey = "dialog-agent";
     const placeholder = document.createElement("option");
     placeholder.value = "";
-    placeholder.textContent = "请选择本次使用的 Agent";
+    placeholder.textContent = t("Select the Agent for this commit");
     if (!dialogAgentId) {
       placeholder.selected = true;
     }
@@ -1006,7 +1018,7 @@ function renderCommitDialog(): HTMLElement {
   dialog.append(detailNode);
 
   const actions = el("div", "modal-actions");
-  const cancel = button("取消", "btn ghost", () => {
+  const cancel = button(t("Cancel"), "btn ghost", () => {
     closeCommitDialog();
     render();
   }, commitBusy);
@@ -1014,7 +1026,7 @@ function renderCommitDialog(): HTMLElement {
   if (locked) {
     cancel.dataset.dialogAutofocus = "";
   }
-  const confirm = button("确认提交", "btn primary", () => submitCommit(), !dialogCanSubmit());
+  const confirm = button(t("Confirm commit"), "btn primary", () => submitCommit(), !dialogCanSubmit());
   confirm.id = "commit-dialog-confirm";
   confirm.dataset.focusKey = "dialog-confirm";
   actions.append(cancel, confirm);
@@ -1075,12 +1087,12 @@ function renderCommitFiles(commit: HistoryCommit): HTMLElement {
   const box = el("div", "commit-files");
   const entry = filesCache.get(commit.oid);
   if (!entry || entry.loading) {
-    box.append(el("div", "files-hint", "正在读取变更文件…"));
+    box.append(el("div", "files-hint", t("Reading changed files…")));
     return box;
   }
   if (entry.error) {
     box.append(el("div", "note error-note", entry.error));
-    box.append(button("重试", "btn ghost small", () => {
+    box.append(button(t("Retry"), "btn ghost small", () => {
       ensureFiles(commit.oid, true);
       render();
     }));
@@ -1088,20 +1100,20 @@ function renderCommitFiles(commit: HistoryCommit): HTMLElement {
   }
   const files: CommitFile[] = entry.files?.files ?? [];
   if (files.length === 0) {
-    box.append(el("div", "files-hint", "该提交没有文件变更。"));
+    box.append(el("div", "files-hint", t("This commit has no file changes.")));
     return box;
   }
   files.forEach((file) => {
     const row = document.createElement("button");
     row.type = "button";
     row.className = "file-row";
-    row.title = "在新标签页中并排对比父提交与该提交的版本";
+    row.title = t("Compare the parent and this commit side by side in a new tab");
     row.dataset.focusKey = `commit-file:${commit.oid}:${file.path}`;
     const status = el("span", `status-badge status-${fileClass(file.status)}`, file.statusName || file.status);
     const pathLine = el("span", "file-path", file.path);
     row.append(status, pathLine);
     if (file.original && file.original !== file.path) {
-      row.append(el("span", "file-original", `原：${file.original}`));
+      row.append(el("span", "file-original", t("Original: {0}", file.original)));
     }
     row.addEventListener("click", () => {
       send({ type: "openCommitDiff", oid: commit.oid, path: file.path });
@@ -1118,7 +1130,9 @@ function renderCommitBlock(commit: HistoryCommit, graphWidth: number): HTMLEleme
   row.type = "button";
   row.className = `commit-row${expanded ? " expanded" : ""}`;
   row.dataset.focusKey = `commit:${commit.oid}`;
-  row.title = `${commit.subject}\n${commit.author} · ${commit.date}\n${commit.oid}${commit.refs ? `\n${commit.refs}` : ""}\n右键可回退、操作分支或归类`;
+  row.title = `${commit.subject}\n${commit.author} · ${commit.date}\n${commit.oid}`
+    + (commit.refs ? `\n${commit.refs}` : "")
+    + t("\nRight-click to restore, manage branches or attribute");
   row.addEventListener("click", () => toggleCommit(commit.oid));
   row.addEventListener("contextmenu", (event) => {
     event.preventDefault();
@@ -1127,13 +1141,13 @@ function renderCommitBlock(commit: HistoryCommit, graphWidth: number): HTMLEleme
   row.append(graphSvg(commit, graphWidth));
 
   const info = el("div", "commit-info");
-  info.append(el("div", "commit-subject", commit.subject || "（无提交说明）"));
+  info.append(el("div", "commit-subject", commit.subject || t("(no commit message)")));
   const meta = el("div", "commit-meta");
-  const role = el("span", "role-pill", commit.roleName || commit.role || "未归属");
+  const role = el("span", "role-pill", commit.roleName || commit.role || t("Unattributed"));
   role.style.backgroundColor = commit.color || commit.laneColor;
   meta.append(role);
   if (commit.unmarked) {
-    meta.append(el("span", "badge", "未标记"));
+    meta.append(el("span", "badge", t("Unmarked")));
   }
   commit.refs.split(",").map((item) => item.trim()).filter(Boolean).forEach((ref) => {
     meta.append(el("span", "ref-badge", ref.replace("HEAD -> ", "HEAD → ")));
@@ -1153,9 +1167,9 @@ function renderCommitBlock(commit: HistoryCommit, graphWidth: number): HTMLEleme
 function renderHistorySection(): HTMLElement {
   const section = el("section", "panel-section history-section");
   const header = el("div", "section-header");
-  header.append(el("span", "section-title", "提交历史"));
+  header.append(el("span", "section-title", t("Commit history")));
   if (history) {
-    const branchText = history.branch || (history.detached ? "分离 HEAD" : "");
+    const branchText = history.branch || (history.detached ? t("Detached HEAD") : "");
     if (branchText) {
       const branchChip = el("span", "branch-chip", branchText);
       branchChip.title = history.head ? `HEAD ${history.head}` : "";
@@ -1163,7 +1177,7 @@ function renderHistorySection(): HTMLElement {
     }
   }
   if (historyLoading) {
-    header.append(el("span", "mini-loading", "读取中…"));
+    header.append(el("span", "mini-loading", t("Loading…")));
   }
   section.append(header);
 
@@ -1172,9 +1186,9 @@ function renderHistorySection(): HTMLElement {
   }
   if (!history) {
     if (historyLoading) {
-      section.append(el("div", "hint-inline", "正在读取提交历史…"));
+      section.append(el("div", "hint-inline", t("Reading commit history…")));
     } else if (!historyError) {
-      section.append(el("div", "hint-inline", "切换到提交页后读取提交历史。"));
+      section.append(el("div", "hint-inline", t("Commit history loads when you switch to the Commit page.")));
     }
     return section;
   }
@@ -1187,14 +1201,14 @@ function renderHistorySection(): HTMLElement {
       const dot = el("span", "color-dot");
       dot.style.backgroundColor = item.color;
       entry.append(dot, el("span", "legend-name", item.name), el("span", "legend-count", String(item.count)));
-      entry.title = `${item.name}：${item.count} 次提交`;
+      entry.title = t("{0}: {1} commits", item.name, item.count);
       legend.append(entry);
     });
     section.append(legend);
   }
 
   if (current.commits.length === 0) {
-    section.append(el("div", "empty", "当前分支还没有提交。"));
+    section.append(el("div", "empty", t("The current branch has no commits yet.")));
   } else {
     const list = el("div", "commit-list");
     current.commits.forEach((commit) => list.append(renderCommitBlock(commit, current.graphWidth)));
@@ -1203,13 +1217,13 @@ function renderHistorySection(): HTMLElement {
   if (current.more) {
     const moreRow = el("div", "more-row");
     if (historyLimit < HISTORY_MAX) {
-      moreRow.append(button(historyLoading ? "读取中…" : "加载更多", "btn ghost", () => {
+      moreRow.append(button(historyLoading ? t("Loading…") : t("Load more"), "btn ghost", () => {
         historyLimit = Math.min(HISTORY_MAX, historyLimit + HISTORY_PAGE);
         requestHistory();
         render();
       }, historyLoading));
     } else {
-      moreRow.append(el("span", "hint-inline", `仅显示最近 ${HISTORY_MAX} 条提交。`));
+      moreRow.append(el("span", "hint-inline", t("Only the latest {0} commits are shown.", HISTORY_MAX)));
     }
     section.append(moreRow);
   }
@@ -1220,7 +1234,7 @@ function renderCommitBody(): HTMLElement {
   const container = el("div", "body commit-body");
   if (!panel) {
     if (!error) {
-      container.append(el("div", "empty", "请先打开一个 Git 仓库文件夹。"));
+      container.append(el("div", "empty", t("Open a Git repository folder first.")));
     }
     return container;
   }
@@ -1269,11 +1283,11 @@ function render(): void {
   }
   if (activeTab === "tasks") {
     if (tasksBusy && !panel) {
-      wrapper.append(el("div", "loading", "正在读取多工作树任务…"));
+      wrapper.append(el("div", "loading", t("Reading multi-worktree tasks…")));
     }
     wrapper.append(renderTaskBody());
     if (tasksBusy && panel) {
-      wrapper.append(el("div", "status-line", "正在刷新任务…"));
+      wrapper.append(el("div", "status-line", t("Refreshing tasks…")));
     }
   } else {
     wrapper.append(renderCommitBody());
@@ -1315,6 +1329,11 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
     return;
   }
   switch (message.type) {
+    case "language": {
+      window.__GIT_WORKBENCH_LANGUAGE__ = message.language;
+      render();
+      break;
+    }
     case "state": {
       const newRoot = message.state?.root ?? null;
       if (newRoot !== lastRoot) {
@@ -1367,7 +1386,7 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
           expandedOid = null;
         }
       } else {
-        historyError = message.error ?? "无法读取提交历史。";
+        historyError = message.error ?? t("Could not read commit history.");
       }
       render();
       break;
@@ -1378,7 +1397,7 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
         filesCache.set(message.oid, {
           loading: false,
           files: null,
-          error: message.error ?? "无法读取变更文件。",
+          error: message.error ?? t("Could not read changed files."),
         });
       }
       render();
@@ -1391,7 +1410,7 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
           break;
         }
         contextLoading = false;
-        contextError = message.error ?? "无法读取提交信息。";
+        contextError = message.error ?? t("Could not read commit information.");
         attributionReady = false;
         pendingContextKey = "";
         render();
@@ -1445,7 +1464,8 @@ window.addEventListener("message", (event: MessageEvent<HostToWebviewMessage>) =
       }
       requestHistory();
       requestContext();
-      setNotice(`已提交 ${message.result.head.oid.slice(0, 7)}${message.result.identity.name ? `（${message.result.identity.name}）` : ""}`);
+      setNotice(t("Committed {0}{1}", message.result.head.oid.slice(0, 7),
+        message.result.identity.name ? ` (${message.result.identity.name})` : ""));
       render();
       break;
     }

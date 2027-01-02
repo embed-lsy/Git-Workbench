@@ -18,6 +18,7 @@ from .gitrepo import Commit
 from .icons import toolbar_icon
 
 
+from .i18n import tr
 THEME = """
 QMainWindow, QDialog { background: #141823; color: #d8deeb; }
 QLabel, QCheckBox { color: #d4dbe8; }
@@ -237,7 +238,7 @@ def button(text, action, *, primary=False, icon_name=None):
     return result
 
 
-def dialog_buttons(dialog, action, *, cancel_text="取消", safe_default=False, icon_name="check"):
+def dialog_buttons(dialog, action, *, cancel_text=tr("取消"), safe_default=False, icon_name="check"):
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
     cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
     cancel.setText(cancel_text)
@@ -480,11 +481,11 @@ class FileReview(QStackedWidget):
         super().__init__()
         overview, layout = panel(margins=(12, 8, 12, 8), spacing=5)
         row = QHBoxLayout()
-        self.summary = label("变更文件", "sectionTitle")
+        self.summary = label(tr("变更文件"), "sectionTitle")
         row.addWidget(self.summary, 1)
         for tool in selection_tools:
             row.addWidget(tool)
-        self.details_button = button("查看所选差异", lambda: self.diff_requested.emit(), icon_name="diff")
+        self.details_button = button(tr("查看所选差异"), lambda: self.diff_requested.emit(), icon_name="diff")
         self.details_button.setEnabled(False)
         row.addWidget(self.details_button)
         layout.addLayout(row)
@@ -495,7 +496,7 @@ class FileReview(QStackedWidget):
         details, layout = panel(margins=(0, 0, 0, 0), spacing=0)
         row = QHBoxLayout()
         row.setContentsMargins(12, 4, 12, 4)
-        self.back_button = button("返回文件清单", self.show_files, icon_name="files")
+        self.back_button = button(tr("返回文件清单"), self.show_files, icon_name="files")
         row.addWidget(self.back_button)
         self.title = label("", "quiet")
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)

@@ -27,8 +27,8 @@ from .commit_dialog import CommitDialog
 from .external_editor import ExternalEditorError, detect_editors, launch as launch_external_editor
 from .files_page import FilesPage
 from .gitrepo import (
-    ACTION_NAMES as _ACTION_NAMES, FileChange, GitFailure, GitTimeout, NotRepository, PushContext,
-    Remote, Repository, Snapshot, change_text,
+    ACTION_NAMES as _ACTION_NAMES, CleanupRefused, FileChange, GitFailure, GitTimeout, NotRepository,
+    PushContext, Remote, Repository, Snapshot, change_text,
 )
 from .icons import application_icon, file_icon, toolbar_icon
 from .local_state import load_state, path_key
@@ -48,6 +48,7 @@ from .worktrees import (
 )
 
 
+from .i18n import AUTO, EN, LANGUAGE_SETTING as _LANGUAGE_SETTING, ZH, tr
 _HISTORY_PAGE = 200
 _READ_RETRY_DELAY = 15
 _REFRESH_INTERVAL = 3.0
@@ -126,7 +127,7 @@ class Workbench(QMainWindow):
         self._task_pool = QThreadPool(self)
         self._task_pool.setMaxThreadCount(2)
 
-        self.setWindowTitle("Git 工作台")
+        self.setWindowTitle(tr("Git 工作台"))
         self.setWindowIcon(application_icon())
         self.resize(1300, 830)
         self.setMinimumSize(940, 600)
@@ -159,12 +160,12 @@ class Workbench(QMainWindow):
         bar.setSpacing(4)
         bar.addWidget(icon_label(application_icon(), 20))
         bar.addSpacing(8)
-        self.new_button = button("新建仓库…", self._new_project_dialog, icon_name="plus")
+        self.new_button = button(tr("新建仓库…"), self._new_project_dialog, icon_name="plus")
         self.new_button.setShortcut(QKeySequence(QKeySequence.StandardKey.New))
-        self.new_button.setToolTip("新建仓库（Ctrl+N）")
-        self.open_button = button("打开仓库…", self._choose_repo, icon_name="folder")
+        self.new_button.setToolTip(tr("新建仓库（Ctrl+N）"))
+        self.open_button = button(tr("打开仓库…"), self._choose_repo, icon_name="folder")
         self.open_button.setShortcut(QKeySequence(QKeySequence.StandardKey.Open))
-        self.open_button.setToolTip("打开仓库（Ctrl+O）")
+        self.open_button.setToolTip(tr("打开仓库（Ctrl+O）"))
         for control in (self.new_button, self.open_button):
             control.setObjectName("toolbarButton")
             bar.addWidget(control)
@@ -172,9 +173,9 @@ class Workbench(QMainWindow):
 
         self.project_picker = ProjectPicker()
         self.project_picker.setObjectName("projectPicker")
-        self.project_picker.setPlaceholderText("最近项目")
-        self.project_picker.setAccessibleName("最近项目")
-        self.project_picker.setToolTip("切换最近项目（Esc 收起列表）")
+        self.project_picker.setPlaceholderText(tr("最近项目"))
+        self.project_picker.setAccessibleName(tr("最近项目"))
+        self.project_picker.setToolTip(tr("切换最近项目（Esc 收起列表）"))
         self.project_picker.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.project_picker.setMinimumWidth(154)
         self.project_picker.setMaximumWidth(410)
@@ -184,16 +185,16 @@ class Workbench(QMainWindow):
         bar.addWidget(self.project_picker, 3)
         bar.addStretch(1)
 
-        self.refresh_button = button("刷新", self._refresh_now, icon_name="refresh")
-        self.refresh_button.setToolTip("立即刷新当前仓库")
-        self.pause_button = button("暂停刷新", self._toggle_refresh_pause)
+        self.refresh_button = button(tr("刷新"), self._refresh_now, icon_name="refresh")
+        self.refresh_button.setToolTip(tr("立即刷新当前仓库"))
+        self.pause_button = button(tr("暂停刷新"), self._toggle_refresh_pause)
         self.pause_button.setCheckable(True)
-        self.pause_button.setToolTip("暂停自动刷新（手动刷新仍然可用）")
-        self.pull_button = self._button_with_sound("拉取…", self._choose_pull, sound="pull", icon_name="pull")
-        self.pull_button.setToolTip("将选定的远程分支拉取到当前本地分支")
-        self.push_button = self._button_with_sound("推送…", self._choose_push, sound="push", icon_name="push")
-        self.push_button.setToolTip("推送当前分支到选定的远程仓库")
-        self.remote_target = QPushButton("推送目标")
+        self.pause_button.setToolTip(tr("暂停自动刷新（手动刷新仍然可用）"))
+        self.pull_button = self._button_with_sound(tr("拉取…"), self._choose_pull, sound="pull", icon_name="pull")
+        self.pull_button.setToolTip(tr("将选定的远程分支拉取到当前本地分支"))
+        self.push_button = self._button_with_sound(tr("推送…"), self._choose_push, sound="push", icon_name="push")
+        self.push_button.setToolTip(tr("推送当前分支到选定的远程仓库"))
+        self.remote_target = QPushButton(tr("推送目标"))
         self.remote_target.setIcon(toolbar_icon("remote"))
         self.remote_target.setMaximumWidth(235)
         self.remote_target_menu = QMenu(self.remote_target)
@@ -201,8 +202,8 @@ class Workbench(QMainWindow):
         self.remote_target_menu.aboutToShow.connect(self._fill_remote_target_menu)
         self.remote_target.setMenu(self.remote_target_menu)
         self.sidebar_toggle = button("", self._toggle_sidebar, icon_name="sidebar")
-        self.sidebar_toggle.setAccessibleName("切换主侧栏")
-        self.sidebar_toggle.setToolTip("收起主侧栏（Ctrl+B）")
+        self.sidebar_toggle.setAccessibleName(tr("切换主侧栏"))
+        self.sidebar_toggle.setToolTip(tr("收起主侧栏（Ctrl+B）"))
         for control in (self.refresh_button, self.pause_button, self.pull_button, self.remote_target,
                         self.push_button, self.sidebar_toggle):
             control.setObjectName("toolbarButton")
@@ -238,7 +239,7 @@ class Workbench(QMainWindow):
         sidebar_layout = QVBoxLayout(self.sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
-        self.page_title = label("源代码管理", "pageTitle")
+        self.page_title = label(tr("源代码管理"), "pageTitle")
         self.page_title.setFixedHeight(35)
         self.page_title.setContentsMargins(14, 0, 8, 0)
         sidebar_layout.addWidget(self.page_title)
@@ -262,11 +263,11 @@ class Workbench(QMainWindow):
         self.operation_label = label()
         self.operation_label.setWordWrap(True)
         operation.addWidget(self.operation_label, 1)
-        self.external_button = button("用外部编辑器打开…", self._show_external_editor_menu, icon_name="files")
-        self.external_button.setToolTip("用 VS Code、Trae 或自定义命令打开所选冲突文件，在编辑器中解决冲突")
-        self.resolve_button = button("标记已解决", self._resolve, icon_name="check")
-        self.finish_button = button("完成合并", self._finish_merge, icon_name="merge")
-        self.abort_button = button("取消合并…", self._abort_merge, icon_name="close")
+        self.external_button = button(tr("用外部编辑器打开…"), self._show_external_editor_menu, icon_name="files")
+        self.external_button.setToolTip(tr("用 VS Code、Trae 或自定义命令打开所选冲突文件，在编辑器中解决冲突"))
+        self.resolve_button = button(tr("标记已解决"), self._resolve, icon_name="check")
+        self.finish_button = button(tr("完成合并"), self._finish_merge, icon_name="merge")
+        self.abort_button = button(tr("取消合并…"), self._abort_merge, icon_name="close")
         for control in (self.external_button, self.resolve_button, self.finish_button, self.abort_button):
             operation.addWidget(control)
         body.addWidget(self.operation_box)
@@ -293,12 +294,12 @@ class Workbench(QMainWindow):
         self.statistics.details.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.statistics.details.customContextMenuRequested.connect(self._statistics_context_menu)
         pages = (
-            ("源代码管理", "变更文件", "branch", *self._build_workspace()),
-            ("分支与历史", "提交图", "graph", *self._build_history()),
-            ("资源管理器", "文件预览", "files", self.project_files.sidebar, self.project_files),
-            ("远程仓库", "远程", "remote", *self._build_remotes()),
-            ("设置", "设置", "settings", *self._build_settings()),
-            ("统计", "统计", "statistics", self.statistics.sidebar, self.statistics),
+            (tr("源代码管理"), tr("变更文件"), "branch", *self._build_workspace()),
+            (tr("分支与历史"), tr("提交图"), "graph", *self._build_history()),
+            (tr("资源管理器"), tr("文件预览"), "files", self.project_files.sidebar, self.project_files),
+            (tr("远程仓库"), tr("远程"), "remote", *self._build_remotes()),
+            (tr("设置"), tr("设置"), "settings", *self._build_settings()),
+            (tr("统计"), tr("统计"), "statistics", self.statistics.sidebar, self.statistics),
         )
         for _, title, icon, side, editor in pages:
             self.sidebar_pages.addWidget(side)
@@ -309,8 +310,8 @@ class Workbench(QMainWindow):
             close_button.setIconSize(QSize(14, 14))
             close_button.setFixedSize(19, 19)
             close_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            close_button.setAccessibleName("关闭标签页")
-            close_button.setToolTip("关闭标签页（Ctrl+W）")
+            close_button.setAccessibleName(tr("关闭标签页"))
+            close_button.setToolTip(tr("关闭标签页（Ctrl+W）"))
             close_button.clicked.connect(lambda checked=False, target=index: self._close_tab(target))
             tab_bar.setTabButton(index, tab_bar.ButtonPosition.RightSide, close_button)
         for index in (_FILES, _WORKSPACE, _HISTORY, _STATISTICS, _REMOTES, _SETTINGS):
@@ -341,7 +342,7 @@ class Workbench(QMainWindow):
         editor_content = QWidget()
         self.editor_pages = QStackedLayout(editor_content)
         self.editor_pages.setContentsMargins(0, 0, 0, 0)
-        self.editor_empty = label("从左侧打开页面，或按 Ctrl+Shift+E 浏览文件。", "editorHint")
+        self.editor_empty = label(tr("从左侧打开页面，或按 Ctrl+Shift+E 浏览文件。"), "editorHint")
         self.editor_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.editor_pages.addWidget(self.tabs)
         self.editor_pages.addWidget(self.editor_empty)
@@ -364,7 +365,7 @@ class Workbench(QMainWindow):
         footer.setContentsMargins(9, 1, 6, 1)
         footer.setSpacing(7)
         footer.addWidget(icon_label(toolbar_icon("branch"), 15))
-        self.head_badge = label("未打开仓库", "branchBadge")
+        self.head_badge = label(tr("未打开仓库"), "branchBadge")
         self.head_badge.setMaximumWidth(310)
         footer.addWidget(self.head_badge)
         self.upstream_badge = label("", "branchBadge")
@@ -374,12 +375,12 @@ class Workbench(QMainWindow):
         footer.addSpacing(10)
         self.notice_icon = icon_label(toolbar_icon("info"), 14)
         footer.addWidget(self.notice_icon)
-        self.notice = label("新建仓库或打开本地文件夹开始。", "quiet")
+        self.notice = label(tr("新建仓库或打开本地文件夹开始。"), "quiet")
         self.notice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         footer.addWidget(self.notice, 1)
         self.sync_label = label("", "quiet")
         footer.addWidget(self.sync_label)
-        self.details_button = button("操作详情", self._show_details, icon_name="details")
+        self.details_button = button(tr("操作详情"), self._show_details, icon_name="details")
         self.details_button.setObjectName("statusButton")
         self.details_button.setEnabled(False)
         footer.addWidget(self.details_button)
@@ -452,7 +453,7 @@ class Workbench(QMainWindow):
     def _tab_menu(self, position):
         tab_bar = self.tabs.tabBar()
         menu = QMenu(tab_bar)
-        close_all = menu.addAction("关闭所有标签页")
+        close_all = menu.addAction(tr("关闭所有标签页"))
         chosen = menu.exec(tab_bar.mapToGlobal(position))
         menu.deleteLater()
         if chosen is close_all:
@@ -470,7 +471,7 @@ class Workbench(QMainWindow):
         if show:
             available = self.content_splitter.width() - self.content_splitter.handleWidth()
             self.content_splitter.setSizes([self._sidebar_width, available - self._sidebar_width])
-        self.sidebar_toggle.setToolTip(("收起" if show else "展开") + "主侧栏（Ctrl+B）")
+        self.sidebar_toggle.setToolTip(tr("{0}主侧栏（Ctrl+B）", tr("收起") if show else tr("展开")))
 
     def _page_changed(self, index):
         self.backdrop.animate_page_change()
@@ -497,7 +498,7 @@ class Workbench(QMainWindow):
         self._selection_changed()
 
     def _file_tab_changed(self, path):
-        self.tabs.setTabText(_FILES, Path(path).name if path else "文件预览")
+        self.tabs.setTabText(_FILES, Path(path).name if path else tr("文件预览"))
         self.tabs.setTabToolTip(_FILES, path)
         self.tabs.setTabIcon(_FILES, file_icon(path) if path else toolbar_icon("files"))
         if path and self.sidebar_pages.currentIndex() == _FILES:
@@ -514,11 +515,11 @@ class Workbench(QMainWindow):
         commit.setSpacing(6)
         self.message = QPlainTextEdit()
         self.message.setFixedHeight(64)
-        self.message.setPlaceholderText("提交说明")
-        self.message.setAccessibleName("提交说明")
+        self.message.setPlaceholderText(tr("提交说明"))
+        self.message.setAccessibleName(tr("提交说明"))
         self.message.textChanged.connect(self._enable)
         commit.addWidget(self.message)
-        self.commit_button = self._button_with_sound("提交…", self._commit, sound="commit", primary=True, icon_name="check")
+        self.commit_button = self._button_with_sound(tr("提交…"), self._commit, sound="commit", primary=True, icon_name="check")
         commit.addWidget(self.commit_button)
         self.commit_hint = label("", "quiet")
         self.commit_hint.setWordWrap(True)
@@ -536,19 +537,19 @@ class Workbench(QMainWindow):
         row = QHBoxLayout()
         row.setContentsMargins(12, 3, 7, 4)
         row.setSpacing(6)
-        row.addWidget(label("变更", "sidebarSection"))
+        row.addWidget(label(tr("变更"), "sidebarSection"))
         self.file_count = label("0", "fileCount")
         self.file_count.setFixedHeight(18)
         self.file_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row.addWidget(self.file_count)
         row.addStretch(1)
-        self.select_all = button("全部勾选", self._toggle_all, icon_name="check")
+        self.select_all = button(tr("全部勾选"), self._toggle_all, icon_name="check")
         self.select_all.setObjectName("toolbarButton")
         layout.addLayout(row)
         layout.addStretch(1)
 
-        self.files = table(["勾选", "文件路径", "状态"])
-        self.files.setAccessibleName("变更文件")
+        self.files = table([tr("勾选"), tr("文件路径"), tr("状态")])
+        self.files.setAccessibleName(tr("变更文件"))
         self.files.setTextElideMode(Qt.TextElideMode.ElideRight)
         header = self.files.header()
         header.setStretchLastSection(False)
@@ -567,18 +568,18 @@ class Workbench(QMainWindow):
         layout = QVBoxLayout(branch_panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
-        branches_title = label("本地分支", "sidebarSection")
+        branches_title = label(tr("本地分支"), "sidebarSection")
         branches_title.setContentsMargins(12, 4, 8, 4)
         layout.addWidget(branches_title)
         self.branches = QListWidget()
         self.branches.setObjectName("sideList")
-        self.branches.setAccessibleName("本地分支")
+        self.branches.setAccessibleName(tr("本地分支"))
         self.branches.setMouseTracking(True)
         self.branches.itemSelectionChanged.connect(self._enable)
-        self.create_button = button("新建…", self._create_branch, icon_name="plus")
-        self.switch_button = button("切换", self._switch_branch, icon_name="switch")
-        self.merge_button = button("合并…", self._merge, icon_name="merge")
-        self.delete_button = button("删除…", self._delete_branch, icon_name="trash")
+        self.create_button = button(tr("新建…"), self._create_branch, icon_name="plus")
+        self.switch_button = button(tr("切换"), self._switch_branch, icon_name="switch")
+        self.merge_button = button(tr("合并…"), self._merge, icon_name="merge")
+        self.delete_button = button(tr("删除…"), self._delete_branch, icon_name="trash")
         row = QHBoxLayout()
         row.setContentsMargins(5, 0, 5, 3)
         row.setSpacing(0)
@@ -593,14 +594,14 @@ class Workbench(QMainWindow):
         vertical.setHandleWidth(3)
         log_panel, layout = panel(margins=(12, 7, 12, 7), spacing=5)
         row = QHBoxLayout()
-        row.addWidget(section_title("提交图", "graph"), 1)
+        row.addWidget(section_title(tr("提交图"), "graph"), 1)
         self.graph_mode = QComboBox()
-        self.graph_mode.addItems(["按分支", "按协作者"])
+        self.graph_mode.addItems([tr("按分支"), tr("按协作者")])
         self.graph_mode.currentIndexChanged.connect(self._redraw_history)
         row.addWidget(self.graph_mode)
-        self.locate_head_button = button("定位当前 HEAD", self._locate_head, icon_name="target")
+        self.locate_head_button = button(tr("定位当前 HEAD"), self._locate_head, icon_name="target")
         row.addWidget(self.locate_head_button)
-        self.more_button = button("加载更多历史", self._more_history, icon_name="history")
+        self.more_button = button(tr("加载更多历史"), self._more_history, icon_name="history")
         row.addWidget(self.more_button)
         layout.addLayout(row)
 
@@ -615,7 +616,7 @@ class Workbench(QMainWindow):
         legend.addStretch(1)
         layout.addLayout(legend)
 
-        self.history = table(["图谱", "提交说明", "分支 / 标签", "协作者", "日期", "短哈希"])
+        self.history = table([tr("图谱"), tr("提交说明"), tr("分支 / 标签"), tr("协作者"), tr("日期"), tr("短哈希")])
         self.history_graph = GraphDelegate(self.history)
         self.history.setItemDelegateForColumn(0, self.history_graph)
         self._rebuild_role_chips()
@@ -634,10 +635,10 @@ class Workbench(QMainWindow):
         row = QHBoxLayout()
         row.setContentsMargins(12, 5, 12, 5)
         row.addWidget(icon_label(toolbar_icon("commit"), 16))
-        self.commit_title = label("提交变更", "quiet")
+        self.commit_title = label(tr("提交变更"), "quiet")
         self.commit_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row.addWidget(self.commit_title, 1)
-        self.restore_button = button("恢复到此版本…", self._restore, primary=True, icon_name="restore")
+        self.restore_button = button(tr("恢复到此版本…"), self._restore, primary=True, icon_name="restore")
         row.addWidget(self.restore_button)
         layout.addLayout(row)
         self.restore_feedback = label()
@@ -645,13 +646,13 @@ class Workbench(QMainWindow):
         self.restore_feedback.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.restore_feedback.hide()
         layout.addWidget(self.restore_feedback)
-        self.commit_files = table(["文件路径", "变动"])
+        self.commit_files = table([tr("文件路径"), tr("变动")])
         self.commit_files.header().setStretchLastSection(False)
         self.commit_files.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.commit_files.setColumnWidth(1, 102)
         self.commit_files.itemSelectionChanged.connect(self._selection_changed)
         self.commit_review = FileReview(self.commit_files)
-        self.commit_review.summary.setText("选择提交以查看变更文件")
+        self.commit_review.summary.setText(tr("选择提交以查看变更文件"))
         self.commit_review.diff_requested.connect(self._open_commit_diff)
         self.commit_diff = self.commit_review.diff
         layout.addWidget(self.commit_review, 1)
@@ -666,18 +667,18 @@ class Workbench(QMainWindow):
         side_layout.setContentsMargins(0, 3, 0, 0)
         self.remote_names = QListWidget()
         self.remote_names.setObjectName("sideList")
-        self.remote_names.setAccessibleName("远程仓库")
+        self.remote_names.setAccessibleName(tr("远程仓库"))
         self.remote_names.setMouseTracking(True)
         side_layout.addWidget(self.remote_names)
 
         frame, layout = panel()
         row = QHBoxLayout()
-        self.remote_caption = label("打开仓库后可查看远程。", "quiet")
+        self.remote_caption = label(tr("打开仓库后可查看远程。"), "quiet")
         row.addWidget(self.remote_caption, 1)
-        self.remote_button = button("配置远程…", self._manage_remotes, icon_name="remote")
+        self.remote_button = button(tr("配置远程…"), self._manage_remotes, icon_name="remote")
         row.addWidget(self.remote_button)
         layout.addLayout(row)
-        self.remote_table = table(["名称", "拉取地址", "推送地址"])
+        self.remote_table = table([tr("名称"), tr("拉取地址"), tr("推送地址")])
         self.remote_table.setColumnWidth(0, 155)
         self.remote_table.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.remote_table, 1)
@@ -709,22 +710,22 @@ class Workbench(QMainWindow):
     def _update_remote_target(self):
         choices = self._push_remotes()
         current = self._current_push_remote(choices)
-        title = "推送目标"
+        title = tr("推送目标")
         if current:
-            title = f"推送目标 · {current.push_title}"
-            message = f"默认推送到 {current.push_title}"
+            title = tr("推送目标 · {0}", current.push_title)
+            message = tr("默认推送到 {0}", current.push_title)
             detail = "\n".join((title, *current.display_urls))
         elif self.repo is None:
-            message = detail = "打开仓库后可查看远程。"
+            message = detail = tr("打开仓库后可查看远程。")
         elif self._remotes is None:
-            title = "推送目标 · 读取中"
-            message = detail = "正在读取远程仓库…"
+            title = tr("推送目标 · 读取中")
+            message = detail = tr("正在读取远程仓库…")
         elif isinstance(self._remotes, GitFailure):
-            title = "推送目标 · 读取失败"
+            title = tr("推送目标 · 读取失败")
             message = detail = str(self._remotes)
         else:
-            title = "推送目标 · 选择远程" if choices else "推送目标 · 未配置"
-            message = detail = "选择当前项目的推送远程。" if choices else "当前仓库还未配置可推送的远程。"
+            title = tr("推送目标 · 选择远程") if choices else tr("推送目标 · 未配置")
+            message = detail = tr("选择当前项目的推送远程。") if choices else tr("当前仓库还未配置可推送的远程。")
         metrics = self.remote_target.fontMetrics()
         caption = current.push_title if current and metrics.horizontalAdvance(title) > 185 else title
         caption = metrics.elidedText(caption, Qt.TextElideMode.ElideMiddle, 185)
@@ -747,7 +748,7 @@ class Workbench(QMainWindow):
             item.triggered.connect(lambda _checked=False, name=remote.name: self._select_push_remote(name))
         if choices:
             menu.addSeparator()
-        menu.addAction(toolbar_icon("remote"), "配置远程…", self._manage_remotes)
+        menu.addAction(toolbar_icon("remote"), tr("配置远程…"), self._manage_remotes)
 
     def _select_push_remote(self, name):
         remote = next((entry for entry in self._push_remotes() if entry.name == name), None)
@@ -755,7 +756,7 @@ class Workbench(QMainWindow):
             return
         saved = self.recent_projects.remember_remote(self.repo.root, name)
         self._update_remote_target()
-        notice = f"当前项目的推送目标已切换为 {remote.push_title}" if saved else "当前项目的推送偏好保存失败。"
+        notice = tr("当前项目的推送目标已切换为 {0}", remote.push_title) if saved else tr("当前项目的推送偏好保存失败。")
         self._set_notice(notice, fail=not saved, success=saved)
 
     def _refresh_remotes(self):
@@ -770,7 +771,7 @@ class Workbench(QMainWindow):
             self._remotes_loading = False
             if epoch == self._epoch:
                 if error and not isinstance(error, GitFailure):
-                    error = GitFailure("无法读取远程仓库。", str(error))
+                    error = GitFailure(tr("无法读取远程仓库。"), str(error))
                 self._show_remotes(error if error is not None else remotes)
             elif self._remotes is None:
                 self._refresh_remotes()
@@ -807,8 +808,8 @@ class Workbench(QMainWindow):
     def _build_settings(self):
         sections = QListWidget()
         sections.setObjectName("sideList")
-        sections.setAccessibleName("设置分类")
-        for name, icon in (("启动", "settings"), ("提交身份", "user"), ("协作者", "user"), ("操作音效", "sound")):
+        sections.setAccessibleName(tr("设置分类"))
+        for name, icon in ((tr("启动"), "settings"), (tr("提交身份"), "user"), (tr("协作者"), "user"), (tr("操作音效"), "sound")):
             sections.addItem(QListWidgetItem(toolbar_icon(icon), name))
         sections.setCurrentRow(0)
 
@@ -828,26 +829,38 @@ class Workbench(QMainWindow):
 
         startup, content = panel(margins=(14, 12, 14, 12), spacing=12)
         startup.setObjectName("settingsCard")
-        content.addWidget(section_title("启动", "settings"))
-        self.auto_open = QCheckBox("启动时打开最近项目")
+        content.addWidget(section_title(tr("启动"), "settings"))
+        self.auto_open = QCheckBox(tr("启动时打开最近项目"))
         self.auto_open.setChecked(self.settings.value(_OPEN_LAST_SETTING, True, type=bool)
                                   if self.settings is not None else True)
         self.auto_open.toggled.connect(self._save_auto_open)
         content.addWidget(self.auto_open)
-        self.boot_animation = QCheckBox("启动时播放开机动画")
+        self.boot_animation = QCheckBox(tr("启动时播放开机动画"))
         self.boot_animation.setChecked(boot_animation_enabled(self.settings))
         self.boot_animation.toggled.connect(self._save_boot_animation)
         content.addWidget(self.boot_animation)
+        language_row = QHBoxLayout()
+        language_row.addWidget(label(tr("语言")))
+        self.language_select = QComboBox()
+        self.language_select.addItems([tr("跟随系统"), "简体中文", "English"])
+        preference = (self.settings.value(_LANGUAGE_SETTING, AUTO, type=str)
+                      if self.settings is not None else AUTO)
+        self.language_select.setCurrentIndex((AUTO, ZH, EN).index(preference)
+                                             if preference in (AUTO, ZH, EN) else 0)
+        self.language_select.currentIndexChanged.connect(self._save_language)
+        language_row.addWidget(self.language_select, 1)
+        content.addLayout(language_row)
+        content.addWidget(label(tr("切换语言后重启应用生效。"), "quiet"))
         layout.addWidget(startup)
 
         identity, content = panel(margins=(14, 12, 14, 12), spacing=8)
         identity.setObjectName("settingsCard")
         row = QHBoxLayout()
-        row.addWidget(section_title("提交身份", "user"), 1)
-        self.identity_button = button("编辑姓名和邮箱…", self._identity, icon_name="user")
+        row.addWidget(section_title(tr("提交身份"), "user"), 1)
+        self.identity_button = button(tr("编辑姓名和邮箱…"), self._identity, icon_name="user")
         row.addWidget(self.identity_button)
         content.addLayout(row)
-        self.identity_scope = label("打开仓库后可修改当前仓库的提交身份。", "quiet")
+        self.identity_scope = label(tr("打开仓库后可修改当前仓库的提交身份。"), "quiet")
         self.identity_scope.setWordWrap(True)
         content.addWidget(self.identity_scope)
         layout.addWidget(identity)
@@ -855,14 +868,14 @@ class Workbench(QMainWindow):
         collaborators, content = panel(margins=(14, 12, 14, 12), spacing=8)
         collaborators.setObjectName("settingsCard")
         row = QHBoxLayout()
-        row.addWidget(section_title("协作者", "user"), 1)
-        self.collaborator_button = button("管理协作者…", self._configure_collaborators, icon_name="user")
+        row.addWidget(section_title(tr("协作者"), "user"), 1)
+        self.collaborator_button = button(tr("管理协作者…"), self._configure_collaborators, icon_name="user")
         row.addWidget(self.collaborator_button)
-        self.export_overrides_button = button("导出归类表…", self._export_overrides, icon_name="details")
-        self.export_overrides_button.setToolTip("导出当前项目的本机手动归类表（JSON）")
+        self.export_overrides_button = button(tr("导出归类表…"), self._export_overrides, icon_name="details")
+        self.export_overrides_button.setToolTip(tr("导出当前项目的本机手动归类表（JSON）"))
         row.addWidget(self.export_overrides_button)
-        self.import_overrides_button = button("导入归类表…", self._import_overrides, icon_name="folder")
-        self.import_overrides_button.setToolTip("从 JSON 文件导入本机手动归类表")
+        self.import_overrides_button = button(tr("导入归类表…"), self._import_overrides, icon_name="folder")
+        self.import_overrides_button.setToolTip(tr("从 JSON 文件导入本机手动归类表"))
         row.addWidget(self.import_overrides_button)
         content.addLayout(row)
         self.collaborator_scope = label("", "quiet")
@@ -872,16 +885,16 @@ class Workbench(QMainWindow):
 
         sounds, content = panel(margins=(14, 12, 14, 12), spacing=8)
         sounds.setObjectName("settingsCard")
-        content.addWidget(section_title("操作音效", "sound"))
-        self.sound_enabled = QCheckBox("启用提交、推送和拉取音效")
+        content.addWidget(section_title(tr("操作音效"), "sound"))
+        self.sound_enabled = QCheckBox(tr("启用提交、推送和拉取音效"))
         self.sound_enabled.setChecked(self.settings.value(_SOUND_ENABLED_SETTING, True, type=bool)
                                       if self.settings is not None else True)
         content.addWidget(self.sound_enabled)
 
         volume_row = QHBoxLayout()
-        volume_row.addWidget(label("音量"))
+        volume_row.addWidget(label(tr("音量")))
         self.sound_volume = QSlider(Qt.Orientation.Horizontal)
-        self.sound_volume.setAccessibleName("操作音效音量")
+        self.sound_volume.setAccessibleName(tr("操作音效音量"))
         self.sound_volume.setRange(0, 100)
         self.sound_volume.setPageStep(10)
         self.sound_volume.setTracking(False)
@@ -892,10 +905,10 @@ class Workbench(QMainWindow):
         self.sound_level.setMinimumWidth(44)
         self.sound_level.setAlignment(Qt.AlignmentFlag.AlignCenter)
         volume_row.addWidget(self.sound_level)
-        self.sound_preview = QPushButton("试听音效")
+        self.sound_preview = QPushButton(tr("试听音效"))
         self.sound_preview.setIcon(toolbar_icon("sound"))
         previews = QMenu(self.sound_preview)
-        for action, caption in (("commit", "提交"), ("push", "推送"), ("pull", "拉取")):
+        for action, caption in (("commit", tr("提交")), ("push", tr("推送")), ("pull", tr("拉取"))):
             item = previews.addAction(caption)
             item.triggered.connect(lambda _checked=False, sound=action: self._play_action_sound(sound))
         self.sound_preview.setMenu(previews)
@@ -920,13 +933,18 @@ class Workbench(QMainWindow):
             self.settings.setValue(setting, value)
             self.settings.sync()
             if self.settings.status() != QSettings.Status.NoError:
-                self._set_notice("无法保存启动设置。", fail=True)
+                self._set_notice(tr("无法保存启动设置。"), fail=True)
 
     def _save_auto_open(self, enabled):
         self._save_startup(_OPEN_LAST_SETTING, enabled)
 
     def _save_boot_animation(self, enabled):
         self._save_startup(BOOT_SETTING, enabled)
+
+    def _save_language(self, index):
+        """Stores the preference; `tr` resolves it on the next start."""
+        self._save_startup(_LANGUAGE_SETTING, (AUTO, ZH, EN)[index])
+        self._set_notice(tr("切换语言后重启应用生效。"), success=True)
 
     def _update_sound_settings(self, _value=None, *, save=True):
         self._sound_generation += 1
@@ -940,7 +958,7 @@ class Workbench(QMainWindow):
             self.settings.setValue(_SOUND_VOLUME_SETTING, volume)
             self.settings.sync()
             if self.settings.status() != QSettings.Status.NoError:
-                self._set_notice("无法保存音效设置。", fail=True)
+                self._set_notice(tr("无法保存音效设置。"), fail=True)
 
     def _button_with_sound(self, text, action, *, sound, **options):
         def clicked():
@@ -962,7 +980,7 @@ class Workbench(QMainWindow):
         def finished(_result, error):
             if generation != self._sound_generation:
                 return
-            self.sound_status.setText("无法播放音效，请检查 Windows 音频输出。" if error else "")
+            self.sound_status.setText(tr("无法播放音效，请检查 Windows 音频输出。") if error else "")
             self.sound_status.setToolTip(str(error) if error else "")
             self.sound_status.setVisible(error is not None and self.sound_enabled.isChecked())
 
@@ -995,12 +1013,12 @@ class Workbench(QMainWindow):
     def _error(self, error):
         details = error.details if isinstance(error, GitFailure) else f"{type(error).__name__}: {error}"
         self._set_notice(str(error), details, fail=True)
-        if str(error).startswith("合并遇到冲突"):
+        if str(error).startswith(tr("合并遇到冲突")):
             self._open_view(_WORKSPACE)
 
     def _show_details(self):
         dialog = QDialog(self)
-        dialog.setWindowTitle("Git 操作详情")
+        dialog.setWindowTitle(tr("Git 操作详情"))
         dialog.resize(750, 440)
         layout = QVBoxLayout(dialog)
         heading = label(self.notice.text())
@@ -1009,7 +1027,7 @@ class Workbench(QMainWindow):
         output = DiffView()
         output.display(self._last_output)
         layout.addWidget(output, 1)
-        close = button("关闭", dialog.accept, icon_name="close")
+        close = button(tr("关闭"), dialog.accept, icon_name="close")
         layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
         dialog.exec()
 
@@ -1044,41 +1062,41 @@ class Workbench(QMainWindow):
             if after:
                 after()
 
-        self._action("正在执行 Git 操作…", work, done)
+        self._action(tr("正在执行 Git 操作…"), work, done)
 
     def _choose_repo(self):
         parent = str(self.repo.root) if self.repo else QDir.currentPath()
-        folder = QFileDialog.getExistingDirectory(self, "打开本地文件夹", parent)
+        folder = QFileDialog.getExistingDirectory(self, tr("打开本地文件夹"), parent)
         if folder:
             self.open_repo(folder, offer_init=True)
 
     def _new_project_dialog(self):
         dialog = QDialog(self)
-        dialog.setWindowTitle("新建 Git 仓库")
+        dialog.setWindowTitle(tr("新建 Git 仓库"))
         dialog.setMinimumWidth(550)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(22, 20, 22, 20)
         layout.setSpacing(12)
-        layout.addWidget(section_title("新建 Git 仓库", "plus"))
+        layout.addWidget(section_title(tr("新建 Git 仓库"), "plus"))
         form = QFormLayout()
         name = QLineEdit()
-        name.setPlaceholderText("输入新文件夹名称")
-        form.addRow("文件夹名称", name)
+        name.setPlaceholderText(tr("输入新文件夹名称"))
+        form.addRow(tr("文件夹名称"), name)
         folder = QLineEdit(str(self.repo.root.parent) if self.repo else QDir.homePath())
         folder.setReadOnly(True)
 
         def browse():
-            destination = QFileDialog.getExistingDirectory(dialog, "选择上级文件夹", folder.text())
+            destination = QFileDialog.getExistingDirectory(dialog, tr("选择上级文件夹"), folder.text())
             if destination:
                 folder.setText(destination)
 
         row = QHBoxLayout()
         row.addWidget(folder, 1)
-        row.addWidget(button("浏览…", browse, icon_name="folder"))
-        form.addRow("保存到", row)
+        row.addWidget(button(tr("浏览…"), browse, icon_name="folder"))
+        form.addRow(tr("保存到"), row)
         layout.addLayout(form)
-        layout.addWidget(label("在所选目录下创建新文件夹，初始分支为 main。", "quiet"))
-        buttons = dialog_buttons(dialog, "创建仓库", icon_name="plus")
+        layout.addWidget(label(tr("在所选目录下创建新文件夹，初始分支为 main。"), "quiet"))
+        buttons = dialog_buttons(dialog, tr("创建仓库"), icon_name="plus")
         confirm = next(widget for widget in buttons.buttons()
                        if buttons.buttonRole(widget) == QDialogButtonBox.ButtonRole.AcceptRole)
         confirm.setEnabled(False)
@@ -1087,7 +1105,7 @@ class Workbench(QMainWindow):
         name.setFocus()
         if dialog.exec() == QDialog.DialogCode.Accepted:
             parent, project_name = folder.text(), name.text()
-            self._load_project("正在创建 Git 仓库…", lambda: Repository.create(parent, project_name), initialized=True)
+            self._load_project(tr("正在创建 Git 仓库…"), lambda: Repository.create(parent, project_name), initialized=True)
 
     def _update_project_picker(self):
         picker = self.project_picker
@@ -1108,7 +1126,7 @@ class Workbench(QMainWindow):
             if project_path_key(entry.path) == current:
                 current_index = index
         picker.setCurrentIndex(current_index)
-        picker.setToolTip(f"最近项目\n{folder}" if folder is not None else "最近打开的 Git 仓库")
+        picker.setToolTip(tr("最近项目\n{0}", folder) if folder is not None else tr("最近打开的 Git 仓库"))
         picker.blockSignals(False)
 
     def _select_project(self, index):
@@ -1132,10 +1150,10 @@ class Workbench(QMainWindow):
             self._refresh_after = 0.0
         if browsing:
             self._unverified_folder = remembered
-            self.setWindowTitle(f"{remembered.name} — Git 工作台")
-            self.head_badge.setText("正在验证 Git 仓库…")
-            self.sync_label.setText("正在验证 Git…")
-            self.work_review.summary.setText("正在验证 Git 仓库…")
+            self.setWindowTitle(tr("{0} — Git 工作台", remembered.name))
+            self.head_badge.setText(tr("正在验证 Git 仓库…"))
+            self.sync_label.setText(tr("正在验证 Git…"))
+            self.work_review.summary.setText(tr("正在验证 Git 仓库…"))
             self._update_project_picker()
             if self._active_view() == _FILES:
                 self.project_files.set_project(remembered)
@@ -1143,25 +1161,25 @@ class Workbench(QMainWindow):
         def failed(error):
             self._update_project_picker()
             if browsing:
-                self.head_badge.setText("Git 验证待刷新")
-                self.sync_label.setText("等待重试")
-                self.work_review.summary.setText("Git 仓库待验证")
+                self.head_badge.setText(tr("Git 验证待刷新"))
+                self.sync_label.setText(tr("等待重试"))
+                self.work_review.summary.setText(tr("Git 仓库待验证"))
                 if isinstance(error, GitTimeout):
                     self._refresh_after = monotonic() + _READ_RETRY_DELAY
             if automatic:
-                prefix = "已打开项目目录。" if browsing else "上次的项目无法打开。"
+                prefix = tr("已打开项目目录。") if browsing else tr("上次的项目无法打开。")
                 self._set_notice(f"{prefix}{error}", self._last_output, fail=True)
             elif offer_init and isinstance(error, NotRepository):
                 if self._confirm(
-                    "初始化 Git 仓库",
-                    f"{folder}\n\n此文件夹尚未用 Git 管理。初始化后可以在 main 分支提交已有文件。",
-                    "初始化 Git",
+                    tr("初始化 Git 仓库"),
+                    tr("{0}\n\n此文件夹尚未用 Git 管理。初始化后可以在 main 分支提交已有文件。", folder),
+                    tr("初始化 Git"),
                 ):
-                    self._load_project("正在初始化 Git 仓库…", lambda: Repository.initialize(folder), initialized=True)
+                    self._load_project(tr("正在初始化 Git 仓库…"), lambda: Repository.initialize(folder), initialized=True)
                 else:
-                    self._set_notice("已取消初始化 Git。")
+                    self._set_notice(tr("已取消初始化 Git。"))
 
-        self._load_project("正在读取仓库…", lambda: Repository.open(folder), failed=failed)
+        self._load_project(tr("正在读取仓库…"), lambda: Repository.open(folder), failed=failed)
 
     def _load_project(self, heading, get_repo, *, initialized=False, failed=None):
         def done(repo):
@@ -1188,17 +1206,17 @@ class Workbench(QMainWindow):
             self._history_target = None
             self._work_diff_path = self._commit_target = self._commit_files_loaded = None
             self._statistics_key = self._statistics_cache = None
-            self.statistics.clear("打开统计以查看提交记录。")
+            self.statistics.clear(tr("打开统计以查看提交记录。"))
             self.statistics.set_branches(())
             with QSignalBlocker(self.files), QSignalBlocker(self.branches), QSignalBlocker(self.history):
                 self.files.clear()
                 self.branches.clear()
                 self.history.clear()
             self.work_review.show_files()
-            self.work_review.summary.setText("正在读取工作区…")
+            self.work_review.summary.setText(tr("正在读取工作区…"))
             self.commit_review.show_files()
             self.commit_files.clear()
-            self.commit_review.summary.setText("选择提交以查看变更文件")
+            self.commit_review.summary.setText(tr("选择提交以查看变更文件"))
             self._set_restore_feedback("")
             self.checked.clear()
             self.file_count.setText("—")
@@ -1212,16 +1230,16 @@ class Workbench(QMainWindow):
             self._remotes_loading = False
             self._show_remotes(None)
             self.upstream_badge.hide()
-            self.identity_scope.setText(f"应用于当前仓库\n{self.repo.root}")
-            self.setWindowTitle(f"{self.repo.root.name} — Git 工作台")
-            self.head_badge.setText("正在读取 HEAD…")
+            self.identity_scope.setText(tr("应用于当前仓库\n{0}", self.repo.root))
+            self.setWindowTitle(tr("{0} — Git 工作台", self.repo.root.name))
+            self.head_badge.setText(tr("正在读取 HEAD…"))
             self.head_badge.setToolTip("")
-            self.sync_label.setText("正在读取 Git…")
+            self.sync_label.setText(tr("正在读取 Git…"))
             if not keep_view:
                 self._select_editor_tab(_WORKSPACE)
-            message = f"Git 已就绪 · {self.repo.root.name}" if initialized else f"已打开 {self.repo.root.name}"
+            message = tr("Git 已就绪 · {0}", self.repo.root.name) if initialized else tr("已打开 {0}", self.repo.root.name)
             if not saved:
-                message += " · 最近项目保存失败"
+                message += tr(" · 最近项目保存失败")
             self._set_notice(message, fail=not saved, success=saved)
 
         self._action(heading, get_repo, done, failed=failed, pool=self._open_pool)
@@ -1288,7 +1306,7 @@ class Workbench(QMainWindow):
                 pending[primary.snapshot.key] = counts
                 publish(self._task_snapshots)
                 if invalidated:
-                    self._set_notice("部分文件登记已自动失效：" + "；".join(invalidated), fail=True)
+                    self._set_notice(tr("{0}部分文件登记已自动失效：", '；'.join(invalidated)), fail=True)
             finish()
 
         def states_done(states, error):
@@ -1374,11 +1392,11 @@ class Workbench(QMainWindow):
     def _show_task_notice(self, current):
         if current is not None and current.conflict:
             if current.unresolved:
-                text = "当前工作区存在 Git 冲突。请先解决冲突再继续操作。"
+                text = tr("当前工作区存在 Git 冲突。请先解决冲突再继续操作。")
             else:
                 paths = "、".join(current.conflict_paths[:3])
                 others = "、".join(current.conflict_with[:3])
-                text = f"其他任务修改了相同路径：{paths}。涉及 {others}。"
+                text = tr("其他任务修改了相同路径：{0}。涉及 {1}。", paths, others)
             self.task_notice.setText(text)
             self.task_notice.setStyleSheet("padding: 5px 10px; color: #f48771; background: #3a2020;")
             self.task_notice.show()
@@ -1398,12 +1416,12 @@ class Workbench(QMainWindow):
 
     def _refresh_status_text(self) -> str:
         if self._refresh_paused:
-            return "已暂停自动刷新"
-        return "自动刷新" if self._window_active else "自动刷新（后台降频）"
+            return tr("已暂停自动刷新")
+        return tr("自动刷新") if self._window_active else tr("自动刷新（后台降频）")
 
     def _toggle_refresh_pause(self, checked: bool = False):
         self._refresh_paused = bool(checked)
-        self.pause_button.setText("继续刷新" if self._refresh_paused else "暂停刷新")
+        self.pause_button.setText(tr("继续刷新") if self._refresh_paused else tr("暂停刷新"))
         self.sync_label.setText(self._refresh_status_text())
         if not self._refresh_paused:
             self.refresh(force=True)
@@ -1439,7 +1457,7 @@ class Workbench(QMainWindow):
         self._polling = True
         request = self._scan_request = Event()
         if self._scan_failed:
-            self.sync_label.setText("正在重试…")
+            self.sync_label.setText(tr("正在重试…"))
 
         def scan():
             if request.is_set():
@@ -1461,18 +1479,18 @@ class Workbench(QMainWindow):
                 self._scan_failed = True
                 if isinstance(error, GitTimeout):
                     self._refresh_after = monotonic() + _READ_RETRY_DELAY
-                self.sync_label.setText("等待重试")
+                self.sync_label.setText(tr("等待重试"))
                 if self.data is None:
-                    self.head_badge.setText("Git 状态待刷新")
-                    self.work_review.summary.setText("工作区状态待刷新")
+                    self.head_badge.setText(tr("Git 状态待刷新"))
+                    self.work_review.summary.setText(tr("工作区状态待刷新"))
                 self._error(error)
                 if self._restore_refresh_pending:
-                    self._set_restore_feedback("恢复提交已创建。读取当前 HEAD 失败，等待下次刷新。", fail=True)
+                    self._set_restore_feedback(tr("恢复提交已创建。读取当前 HEAD 失败，等待下次刷新。"), fail=True)
                 self._enable()
             else:
                 self._refresh_after = 0.0
                 if self._scan_failed:
-                    self._set_notice("已重新连接到仓库")
+                    self._set_notice(tr("已重新连接到仓库"))
                 snapshot, stamp = result
                 self._scan_epoch = epoch
                 self._apply_scan(snapshot, stamp)
@@ -1487,21 +1505,21 @@ class Workbench(QMainWindow):
         self._scan_failed = False
         self._file_stamp = stamp
         head, old_head = snapshot.work.head, previous.work.head if previous else None
-        branch = head.branch or "分离 HEAD"
+        branch = head.branch or tr("分离 HEAD")
         shown_branch = self.head_badge.fontMetrics().elidedText(branch, Qt.TextElideMode.ElideMiddle, 165)
-        suffix = " · 等待第一次提交"
+        suffix = tr(" · 等待第一次提交")
         if head.oid:
             suffix = f" · HEAD {head.oid[:8]}" if head.branch else f" · {head.oid[:8]}"
         self.head_badge.setText(shown_branch + suffix)
         self.head_badge.setToolTip(f"{branch}\nHEAD {head.oid}" if head.oid else branch + suffix)
         source = snapshot.upstream_ref.removeprefix("refs/heads/")
         if snapshot.upstream_remote == "." and source:
-            upstream = f"本地 {source}"
+            upstream = tr("本地 {0}", source)
         elif snapshot.upstream_remote and source:
             upstream = f"{snapshot.upstream_remote}/{source}"
         else:
-            upstream = "未设置"
-        upstream_text = f"上游 · {upstream}"
+            upstream = tr("未设置")
+        upstream_text = tr("上游 · {0}", upstream)
         self.upstream_badge.setText(self.upstream_badge.fontMetrics().elidedText(
             upstream_text, Qt.TextElideMode.ElideMiddle, self.upstream_badge.maximumWidth(),
         ))
@@ -1521,8 +1539,8 @@ class Workbench(QMainWindow):
         if self._restore_refresh_pending:
             self._restore_refresh_pending = False
             self._select_head()
-            position = f"当前 HEAD {head.oid[:8]}。" if head.oid else "当前分支还没有提交。"
-            self._set_restore_feedback("恢复提交已创建。" + position)
+            position = tr("当前 HEAD {0}。", head.oid[:8]) if head.oid else tr("当前分支还没有提交。")
+            self._set_restore_feedback(tr("{0}恢复提交已创建。", position))
         self._seek_statistics_commit()
         if previous is None:  # the first read of a project shows its page group by group
             self.reveal.play(*self._reveals[_WORKSPACE])
@@ -1550,7 +1568,7 @@ class Workbench(QMainWindow):
                 row.setIcon(1, file_icon(change.path))
             row.setData(0, DATA_ROLE, change)
             row.setToolTip(1, f"{shown_path}\n{status}")
-            row.setToolTip(2, f"{status}\n暂存状态 {change.staged}，工作区状态 {change.working}")
+            row.setToolTip(2, tr("{0}\n暂存状态 {1}，工作区状态 {2}", status, change.staged, change.working))
             row.setForeground(2, QColor(color))
             if not change.conflicted and not snapshot.work.operation:
                 row.setCheckState(0, Qt.CheckState.Checked if change.path in self.checked else Qt.CheckState.Unchecked)
@@ -1563,7 +1581,7 @@ class Workbench(QMainWindow):
         self.files.blockSignals(False)
         count = len(snapshot.work.changes)
         self.file_count.setText(str(count))
-        self.work_review.summary.setText(f"{count} 个变更文件" if count else "工作区没有变更")
+        self.work_review.summary.setText(tr("{0} 个变更文件", count) if count else tr("工作区没有变更"))
         self.change_badge.setText(str(count) if count < 100 else "99+")
         width = 24 if count >= 100 else 19 if count >= 10 else 16
         self.change_badge.setGeometry(43 - width, 27, width, 16)
@@ -1609,7 +1627,7 @@ class Workbench(QMainWindow):
                 row.setToolTip(f"{branch.name}\n{branch.oid}")
             else:
                 row.setText(f"{branch.name} · worktree")
-                row.setToolTip(f"{branch.name}\n已在 {snapshot.path} 中检出。点击切换会打开该 worktree。")
+                row.setToolTip(tr("{0}\n已在 {1} 中检出。点击切换会打开该 worktree。", branch.name, snapshot.path))
 
     def _fill_history(self, snapshot, *, keep_selection):
         previous = self._historical() if keep_selection else None
@@ -1631,7 +1649,7 @@ class Workbench(QMainWindow):
             refs = commit.refs
             if is_head:
                 refs = ", ".join(ref.removeprefix("HEAD -> ") for ref in refs.split(", ") if ref != "HEAD")
-                refs = f"当前 HEAD · {refs}" if refs else "当前 HEAD"
+                refs = tr("当前 HEAD · {0}", refs) if refs else tr("当前 HEAD")
             name = self.collaborators.role_name(role)
             author = f"{name} · {commit.author}" if commit.author else name
             row = QTreeWidgetItem(["", commit.subject, refs, author, commit.date, commit.oid[:8]])
@@ -1685,14 +1703,14 @@ class Workbench(QMainWindow):
             chip.setStyleSheet(f"color: {color};")
             chip.setIcon(toolbar_icon("commit", color))
             chip.setCheckable(True)
-            chip.setToolTip(f"突出显示{name}提交")
+            chip.setToolTip(tr("突出显示{0}提交", name))
             self.role_focus.addButton(chip)
             self.role_chips_layout.addWidget(chip)
             self.role_chips[role] = chip
 
     def _email_picker(self, field, title, choices):
-        picker = QPushButton("已用邮箱")
-        picker.setAccessibleName(f"{title}，选择已用邮箱")
+        picker = QPushButton(tr("已用邮箱"))
+        picker.setAccessibleName(tr("{0}，选择已用邮箱", title))
         picker.setEnabled(bool(choices))
         menu = QMenu(picker)
         for address in choices:
@@ -1705,27 +1723,27 @@ class Workbench(QMainWindow):
         if self.repo is None:
             return
         dialog = QDialog(self)
-        dialog.setWindowTitle("协作者设置")
+        dialog.setWindowTitle(tr("协作者设置"))
         dialog.setMinimumWidth(640)
         dialog.resize(800, 470)
         layout = QVBoxLayout(dialog)
         my_choices, agent_choices = self.recent_projects.author_email_choices()
         mine = QLineEdit(", ".join(sorted(self.collaborators.mine)))
-        mine.setAccessibleName("我的作者邮箱")
-        mine.setPlaceholderText("输入作者邮箱")
+        mine.setAccessibleName(tr("我的作者邮箱"))
+        mine.setPlaceholderText(tr("输入作者邮箱"))
         mine_row = QHBoxLayout()
         mine_row.addWidget(mine, 1)
-        mine_row.addWidget(self._email_picker(mine, "我的作者邮箱", my_choices))
+        mine_row.addWidget(self._email_picker(mine, tr("我的作者邮箱"), my_choices))
         form = QFormLayout()
-        form.addRow("我的作者邮箱", mine_row)
+        form.addRow(tr("我的作者邮箱"), mine_row)
         layout.addLayout(form)
 
-        caption = label("Agent（名称 · 正式邮箱 · 历史标记）", "sidebarSection")
+        caption = label(tr("Agent（名称 · 正式邮箱 · 历史标记）"), "sidebarSection")
         caption.setContentsMargins(0, 8, 0, 0)
         layout.addWidget(caption)
         rows_box = QWidget()
         rows_box.setObjectName("agentRows")
-        rows_box.setAccessibleName("Agent 列表")
+        rows_box.setAccessibleName(tr("Agent 列表"))
         rows_layout = QVBoxLayout(rows_box)
         rows_layout.setContentsMargins(0, 0, 0, 0)
         rows_layout.setSpacing(6)
@@ -1749,16 +1767,16 @@ class Workbench(QMainWindow):
                 if not name and not official and not marker:
                     continue
                 if not name:
-                    raise ValueError("请填写 Agent 名称，或删除这一行。")
+                    raise ValueError(tr("请填写 Agent 名称，或删除这一行。"))
                 if any(char in name for char in ":<>") or any(ord(char) < 32 for char in name):
-                    raise ValueError(f"Agent 名称「{name}」不能包含冒号、尖括号或换行。")
+                    raise ValueError(tr("Agent 名称「{0}」不能包含冒号、尖括号或换行。", name))
                 if name.casefold() in names:
-                    raise ValueError(f"Agent 名称「{name}」已存在。")
+                    raise ValueError(tr("Agent 名称「{0}」已存在。", name))
                 if len(official) > 1:
-                    raise ValueError(f"Agent「{name}」只能保留一个正式邮箱，其余旧邮箱会自动作为历史识别信息。")
+                    raise ValueError(tr("Agent「{0}」只能保留一个正式邮箱，其余旧邮箱会自动作为历史识别信息。", name))
                 email = next(iter(official), "")
                 if marker and marker.casefold() in markers:
-                    raise ValueError(f"提交标记「{marker}」已被其他 Agent 使用。")
+                    raise ValueError(tr("提交标记「{0}」已被其他 Agent 使用。", marker))
                 names.add(name.casefold())
                 if marker:
                     markers.add(marker.casefold())
@@ -1775,7 +1793,7 @@ class Workbench(QMainWindow):
                 for value in (agent.name, *agent.name_aliases):
                     key = value.casefold()
                     if key in owners and owners[key] != agent.id:
-                        raise ValueError(f"Agent 名称「{value}」与其他 Agent 的名称或历史名称冲突。")
+                        raise ValueError(tr("Agent 名称「{0}」与其他 Agent 的名称或历史名称冲突。", value))
                     owners[key] = agent.id
             return tuple(agents)
 
@@ -1791,23 +1809,23 @@ class Workbench(QMainWindow):
             line.setContentsMargins(0, 0, 0, 0)
             line.setSpacing(5)
             name = QLineEdit(agent.name if agent else "")
-            name.setAccessibleName("Agent 名称")
-            name.setPlaceholderText("名称，例如 ZCode")
+            name.setAccessibleName(tr("Agent 名称"))
+            name.setPlaceholderText(tr("名称，例如 ZCode"))
             initial_email = (agent.primary_email if agent and agent.primary_email
                              else " ".join(sorted(agent.emails)) if agent else "")
             emails = QLineEdit(initial_email)
-            emails.setAccessibleName("Agent 正式邮箱")
-            emails.setPlaceholderText("正式邮箱，用于识别旧提交")
+            emails.setAccessibleName(tr("Agent 正式邮箱"))
+            emails.setPlaceholderText(tr("正式邮箱，用于识别旧提交"))
             marker = QLineEdit(agent.marker if agent else "")
-            marker.setAccessibleName("Agent 标记")
-            marker.setPlaceholderText("标记，例如 [ZCode]")
-            picker = self._email_picker(emails, "Agent 作者邮箱", agent_choices)
+            marker.setAccessibleName(tr("Agent 标记"))
+            marker.setPlaceholderText(tr("标记，例如 [ZCode]"))
+            picker = self._email_picker(emails, tr("Agent 作者邮箱"), agent_choices)
             entry = {"widget": row, "name": name, "emails": emails, "marker": marker, "agent": agent,
                      "aliases": set(agent.aliases) if agent else set(),
                      "name_aliases": set(agent.name_aliases) if agent else set()}
             remove = button("", lambda checked=False, entry=entry: remove_row(entry), icon_name="trash")
-            remove.setAccessibleName(f"删除 Agent {agent.name if agent else ''}".strip())
-            remove.setToolTip("从协作者名单中移除此 Agent，保存后生效")
+            remove.setAccessibleName(tr("删除 Agent {0}", agent.name if agent else '').strip())
+            remove.setToolTip(tr("从协作者名单中移除此 Agent，保存后生效"))
             for widget, stretch in ((name, 3), (emails, 4), (marker, 3), (picker, 0), (remove, 0)):
                 line.addWidget(widget, stretch)
             agent_rows.append(entry)
@@ -1818,14 +1836,12 @@ class Workbench(QMainWindow):
 
         for agent in self.collaborators.agents:
             append_row(agent)
-        layout.addWidget(button("添加 Agent…", lambda checked=False: append_row(), icon_name="plus"))
-        hint = label("Agent 名称唯一，提交说明写入 Assisted-by: <名称>:<模型>；改名后旧名称会自动保留为历史别名。"
-                     "每个 Agent 只填写一个正式邮箱，旧配置中的其他邮箱继续用于识别历史提交；"
-                     "多个 Agent 共用同一邮箱时，旧提交按邮箱无法区分，会归为待归类。协作者名单会在本机共享。", "quiet")
+        layout.addWidget(button(tr("添加 Agent…"), lambda checked=False: append_row(), icon_name="plus"))
+        hint = label(tr("Agent 名称唯一，提交说明写入 Assisted-by: <名称>:<模型>；改名后旧名称会自动保留为历史别名。每个 Agent 只填写一个正式邮箱，旧配置中的其他邮箱继续用于识别历史提交；多个 Agent 共用同一邮箱时，旧提交按邮箱无法区分，会归为待归类。协作者名单会在本机共享。"), "quiet")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         layout.addWidget(validation)
-        buttons = dialog_buttons(dialog, "保存")
+        buttons = dialog_buttons(dialog, tr("保存"))
         buttons.accepted.disconnect(dialog.accept)
 
         def save():
@@ -1863,11 +1879,11 @@ class Workbench(QMainWindow):
 
     def _classify_commit(self, commit, global_position):
         menu = QMenu(self)
-        actions = {menu.addAction(f"归类为{self.collaborators.role_name(role)}"): role
+        actions = {menu.addAction(tr("归类为{0}", self.collaborators.role_name(role))): role
                    for role in self.collaborators.role_order()}
         if commit.oid in self.collaborators.overrides:
             menu.addSeparator()
-            actions[menu.addAction("清除本机归类")] = ""
+            actions[menu.addAction(tr("清除本机归类"))] = ""
         chosen = menu.exec(global_position)
         if chosen in actions:
             self._apply_override(commit.oid, actions[chosen])
@@ -1883,9 +1899,9 @@ class Workbench(QMainWindow):
     def _export_report(self):
         report = self.statistics.report
         if report is None or self._statistics_cache is None:
-            self._set_notice("统计尚未加载，暂时不能导出报告。", fail=True)
+            self._set_notice(tr("统计尚未加载，暂时不能导出报告。"), fail=True)
             return
-        directory = QFileDialog.getExistingDirectory(self, "选择报告导出目录")
+        directory = QFileDialog.getExistingDirectory(self, tr("选择报告导出目录"))
         if not directory:
             return
         source, _entries = self._statistics_cache
@@ -1898,13 +1914,13 @@ class Workbench(QMainWindow):
         try:
             paths = write_report(payload, directory)
         except OSError as error:
-            self._set_notice(f"导出报告失败：{error}", fail=True)
+            self._set_notice(tr("导出报告失败：{0}", error), fail=True)
             return
-        self._set_notice("已导出审计报告：" + "、".join(path.name for path in paths), success=True)
+        self._set_notice(tr("{0}已导出审计报告：", '、'.join((path.name for path in paths))), success=True)
 
     def _export_overrides(self):
         path, _filter = QFileDialog.getSaveFileName(
-            self, "导出归类表", "git-workbench-overrides.json", "JSON 文件 (*.json)",
+            self, tr("导出归类表"), "git-workbench-overrides.json", tr("JSON 文件 (*.json)"),
         )
         if not path:
             return
@@ -1914,27 +1930,27 @@ class Workbench(QMainWindow):
                 encoding="utf-8",
             )
         except OSError as error:
-            self._set_notice(f"导出归类表失败：{error}", fail=True)
+            self._set_notice(tr("导出归类表失败：{0}", error), fail=True)
             return
-        self._set_notice(f"已导出 {len(self.collaborators.overrides)} 条本机归类。", success=True)
+        self._set_notice(tr("已导出 {0} 条本机归类。", len(self.collaborators.overrides)), success=True)
 
     def _import_overrides(self):
         path, _filter = QFileDialog.getOpenFileName(
-            self, "导入归类表", "", "JSON 文件 (*.json)",
+            self, tr("导入归类表"), "", tr("JSON 文件 (*.json)"),
         )
         if not path:
             return
         try:
             imported = parse_overrides(Path(path).read_text(encoding="utf-8"), self.collaborators.role_order())
         except (OSError, ValueError) as error:
-            self._set_notice(f"导入归类表失败：{error}", fail=True)
+            self._set_notice(tr("导入归类表失败：{0}", error), fail=True)
             return
         if not imported:
-            self._set_notice("归类表中没有可导入的记录。")
+            self._set_notice(tr("归类表中没有可导入的记录。"))
             return
         overrides = {**self.collaborators.overrides, **imported}
         if self._save_collaborators(replace(self.collaborators, overrides=overrides)):
-            self._set_notice(f"已导入 {len(imported)} 条本机归类。", success=True)
+            self._set_notice(tr("已导入 {0} 条本机归类。", len(imported)), success=True)
 
     def _save_collaborators(self, profile, *, force: bool = False):
         removed = ({agent.id for agent in self.collaborators.agents}
@@ -1948,10 +1964,9 @@ class Workbench(QMainWindow):
                 if not force:
                     names = "、".join(agent_id for agent_id in busy)
                     if not self._confirm(
-                        "Agent 仍在使用",
-                        f"{names} 还有 worktree 或待提交登记。\n强制删除会解除这些 worktree 的归属，"
-                        "恢复默认 Git 身份，并作废待提交登记。",
-                        "强制删除",
+                        tr("Agent 仍在使用"),
+                        tr("{0} 还有 worktree 或待提交登记。\n强制删除会解除这些 worktree 的归属，恢复默认 Git 身份，并作废待提交登记。", names),
+                        tr("强制删除"),
                     ):
                         return False
                     force = True
@@ -1962,7 +1977,7 @@ class Workbench(QMainWindow):
         self.collaborators = profile
         saved = self.recent_projects.remember_collaborators(self.repo.root, profile)
         self._rebuild_role_chips()
-        self._set_notice("协作者设置已保存，其他项目也会沿用" if saved else "协作者设置保存失败", fail=not saved, success=saved)
+        self._set_notice(tr("协作者设置已保存，其他项目也会沿用") if saved else tr("协作者设置保存失败"), fail=not saved, success=saved)
         self._redraw_history()
         self._refresh_statistics()
         return saved
@@ -1987,7 +2002,7 @@ class Workbench(QMainWindow):
         repo, tips, start, end = source
         cache = self._statistics_cache
         self._statistics_running = True
-        self.statistics.clear("正在读取提交和变更文件…")
+        self.statistics.clear(tr("正在读取提交和变更文件…"))
 
         def read():
             if cache and cache[0] == source:
@@ -2042,7 +2057,7 @@ class Workbench(QMainWindow):
                 self.limit *= 2
         else:
             self._history_target = None
-            self._set_notice("该提交已离开当前历史范围，请重新读取分支。")
+            self._set_notice(tr("该提交已离开当前历史范围，请重新读取分支。"))
 
     def _select_head(self):
         oid = self.data.work.head.oid
@@ -2057,7 +2072,7 @@ class Workbench(QMainWindow):
     def _locate_head(self):
         if not self._select_head():
             oid = self.data.work.head.oid
-            self._set_notice(f"当前 HEAD {oid[:8]} 尚未加载。可加载更多历史后定位。")
+            self._set_notice(tr("当前 HEAD {0} 尚未加载。可加载更多历史后定位。", oid[:8]))
 
     def _file(self):
         row = self.files.currentItem()
@@ -2095,7 +2110,7 @@ class Workbench(QMainWindow):
             with QSignalBlocker(self.commit_review), QSignalBlocker(self.commit_files):
                 self.commit_review.show_files()
                 self.commit_files.clear()
-            self.commit_review.summary.setText("正在读取变更文件…" if key else "选择提交以查看变更文件")
+            self.commit_review.summary.setText(tr("正在读取变更文件…") if key else tr("选择提交以查看变更文件"))
         if key is None or self._busy or self._scan_failed or self._commit_listing or key == self._commit_files_loaded:
             return
         repo = self.repo
@@ -2106,7 +2121,7 @@ class Workbench(QMainWindow):
             if self._commit_target == key:
                 self._commit_files_loaded = key
                 if error is not None:
-                    self.commit_review.summary.setText("无法读取这次提交的变更文件")
+                    self.commit_review.summary.setText(tr("无法读取这次提交的变更文件"))
                     self._error(error)
                 else:
                     with QSignalBlocker(self.commit_files):
@@ -2119,7 +2134,7 @@ class Workbench(QMainWindow):
                             row.setToolTip(0, path)
                             self.commit_files.addTopLevelItem(row)
                         self.commit_files.setCurrentItem(self.commit_files.topLevelItem(0))
-                    summary = f"{len(files)} 个变更文件" if files else "这条提交没有文件变动"
+                    summary = tr("{0} 个变更文件", len(files)) if files else tr("这条提交没有文件变动")
                     self.commit_review.summary.setText(summary)
             self._selection_changed()
 
@@ -2150,12 +2165,12 @@ class Workbench(QMainWindow):
         if not reviewing:
             self._work_diff_path = None
         path = self._work_diff_path or ""
-        shown = f"{Path(path).name} (差异)" if reviewing else "变更文件"
+        shown = tr("{0} (差异)", Path(path).name) if reviewing else tr("变更文件")
         if self.tabs.tabText(_WORKSPACE) != shown:
             self.tabs.setTabText(_WORKSPACE, shown)
             self.tabs.setTabIcon(_WORKSPACE, toolbar_icon("diff", "#75beff") if path else toolbar_icon("branch"))
         self.tabs.setTabToolTip(_WORKSPACE, path)
-        self.commit_title.setText(f"{commit.oid[:8]} · {commit.subject}" if commit else "提交变更")
+        self.commit_title.setText(f"{commit.oid[:8]} · {commit.subject}" if commit else tr("提交变更"))
         self._load_commit_files()
         self._enable()
         self._load_preview()
@@ -2167,7 +2182,7 @@ class Workbench(QMainWindow):
         repo, tab, item = key[:3]
         view = self.file_diff if tab == _WORKSPACE else self.commit_diff
         if tab != _WORKSPACE or not self._loaded_preview or self._loaded_preview[:3] != key[:3]:
-            view.display("正在读取差异…")
+            view.display(tr("正在读取差异…"))
         self._previewing = True
 
         def read():
@@ -2213,9 +2228,9 @@ class Workbench(QMainWindow):
         self.remote_button.setEnabled(bool(self.repo) and not self._busy)
         self.remote_target.setEnabled(bool(self.repo) and not self._busy)
         self.push_button.setEnabled(bool(on_branch and has_commit))
-        self.push_button.setText("正在推送…" if self._remote_operation == "push" else "推送…")
+        self.push_button.setText(tr("正在推送…") if self._remote_operation == "push" else tr("推送…"))
         self.pull_button.setEnabled(on_branch)
-        self.pull_button.setText("正在拉取…" if self._remote_operation == "pull" else "拉取…")
+        self.pull_button.setText(tr("正在拉取…") if self._remote_operation == "pull" else tr("拉取…"))
         self.new_button.setEnabled(not self._busy)
         self.open_button.setEnabled(not self._busy)
         self.project_picker.setEnabled(not self._busy and self.project_picker.count() > 0)
@@ -2226,39 +2241,39 @@ class Workbench(QMainWindow):
             bool(self.repo) and not self._busy and bool(self.collaborators.overrides))
         self.import_overrides_button.setEnabled(bool(self.repo) and not self._busy)
         self.collaborator_scope.setText(
-            f"{self.repo.root.name} · 协作者名单在本机共享保存，切换项目后继续使用；手动归类仅用于当前项目。"
-            if self.repo else "打开仓库后可管理本机共用的协作者名单。"
+            tr("{0} · 协作者名单在本机共享保存，切换项目后继续使用；手动归类仅用于当前项目。", self.repo.root.name)
+            if self.repo else tr("打开仓库后可管理本机共用的协作者名单。")
         )
         self.work_review.details_button.setEnabled(bool(ready and self._file()))
         self.commit_review.details_button.setEnabled(bool(
             ready and self._commit_file() and self._commit_files_loaded == self._commit_target
         ))
         self.select_all.setEnabled(bool(normal and work.changes))
-        self.select_all.setText("取消勾选" if self.checked and len(self.checked) == len(work.changes) else "全部勾选")
+        self.select_all.setText(tr("取消勾选") if self.checked and len(self.checked) == len(work.changes) else tr("全部勾选"))
         self.message.setEnabled(on_branch)
         if self._busy:
-            commit_reason = "等待当前 Git 操作完成。"
+            commit_reason = tr("等待当前 Git 操作完成。")
         elif self._scan_failed:
-            commit_reason = "Git 状态读取失败。点击「刷新」重试。"
+            commit_reason = tr("Git 状态读取失败。点击「刷新」重试。")
         elif work is None:
-            commit_reason = "等待读取仓库状态。" if self.repo else "请先打开仓库。"
+            commit_reason = tr("等待读取仓库状态。") if self.repo else tr("请先打开仓库。")
         elif not normal:
-            commit_reason = "请先处理工作区的冲突或正在进行的 Git 操作。"
+            commit_reason = tr("请先处理工作区的冲突或正在进行的 Git 操作。")
         elif not on_branch:
-            commit_reason = "请先切换到一个本地分支。"
+            commit_reason = tr("请先切换到一个本地分支。")
         elif not work.changes:
-            commit_reason = "工作区没有可提交的变更。"
+            commit_reason = tr("工作区没有可提交的变更。")
         elif not self.checked:
-            commit_reason = "请勾选要提交的文件。"
+            commit_reason = tr("请勾选要提交的文件。")
         elif not self.message.toPlainText().strip():
-            commit_reason = "请填写提交说明。"
+            commit_reason = tr("请填写提交说明。")
         else:
             commit_reason = ""
         self.commit_button.setEnabled(not commit_reason)
-        self.commit_button.setToolTip(commit_reason or "先选择作者，再确认提交勾选的文件。")
+        self.commit_button.setToolTip(commit_reason or tr("先选择作者，再确认提交勾选的文件。"))
         self.commit_hint.setText(commit_reason)
         self.commit_hint.setVisible(bool(commit_reason and (self.repo or self._unverified_folder)))
-        self.commit_button.setText(f"提交 {len(self.checked)} 项…" if self.checked else "提交…")
+        self.commit_button.setText(tr("提交 {0} 项…", len(self.checked)) if self.checked else tr("提交…"))
         self.create_button.setEnabled(has_commit)
         self.switch_button.setEnabled(another_branch)
         self.merge_button.setEnabled(bool(another_branch and on_branch))
@@ -2275,7 +2290,7 @@ class Workbench(QMainWindow):
             control.setVisible(merging)
         if merging:
             conflicts = sum(change.conflicted for change in work.changes)
-            self.operation_label.setText(f"正在合并 · {conflicts} 个冲突文件" if conflicts else "冲突已处理，可以完成合并。")
+            self.operation_label.setText(tr("正在合并 · {0} 个冲突文件", conflicts) if conflicts else tr("冲突已处理，可以完成合并。"))
             selected_conflict = bool(
                 ready and self._active_view() == _WORKSPACE and self._file() and self._file().conflicted
             )
@@ -2284,7 +2299,7 @@ class Workbench(QMainWindow):
             self.finish_button.setEnabled(ready and conflicts == 0)
             self.abort_button.setEnabled(ready)
         elif work and work.operation:
-            self.operation_label.setText(f"Git 正在处理{work.operation}。请先在发起操作的工具中完成。")
+            self.operation_label.setText(tr("Git 正在处理{0}。请先在发起操作的工具中完成。", work.operation))
 
     def _commit(self):
         repo, head = self.repo, self.data.work.head
@@ -2308,7 +2323,7 @@ class Workbench(QMainWindow):
                 clear_committed_claims(repo, self.collaborators, selected)
             return result
 
-        self._write(work, "已创建提交", after=self.message.clear)
+        self._write(work, tr("已创建提交"), after=self.message.clear)
 
     def _open_task_path(self, path: str):
         if self.repo is None or path_key(path) == path_key(self.repo.root):
@@ -2319,7 +2334,7 @@ class Workbench(QMainWindow):
         if self.repo is None or self.data is None:
             return
         dialog = QDialog(self)
-        dialog.setWindowTitle("新建 worktree")
+        dialog.setWindowTitle(tr("新建 worktree"))
         dialog.setMinimumWidth(470)
         layout = QVBoxLayout(dialog)
         form = QFormLayout()
@@ -2327,24 +2342,24 @@ class Workbench(QMainWindow):
         for agent in self.collaborators.agents:
             agent_picker.addItem(agent.name, agent.id)
         module = QLineEdit()
-        module.setPlaceholderText("例如 电机驱动")
+        module.setPlaceholderText(tr("例如 电机驱动"))
         baseline = QComboBox()
         current = self.data.work.head.branch
         if current:
-            baseline.addItem(f"当前分支 {current} 最新", f"refs/heads/{current}")
+            baseline.addItem(tr("当前分支 {0} 最新", current), f"refs/heads/{current}")
         for branch in sorted(self.data.branches, key=lambda item: item.name.casefold()):
             if branch.name != current:
                 baseline.addItem(branch.name, branch.ref)
         if not baseline.count() and self.data.work.head.oid:
-            baseline.addItem("当前 HEAD", self.data.work.head.oid)
+            baseline.addItem(tr("当前 HEAD"), self.data.work.head.oid)
         form.addRow("Agent", agent_picker)
-        form.addRow("模块", module)
-        form.addRow("基线", baseline)
+        form.addRow(tr("模块"), module)
+        form.addRow(tr("基线"), baseline)
         layout.addLayout(form)
-        hint = label("一个独立 worktree 只属于一个 Agent 和一个完整模块。创建后会自动切换过去。", "quiet")
+        hint = label(tr("一个独立 worktree 只属于一个 Agent 和一个完整模块。创建后会自动切换过去。"), "quiet")
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        buttons = dialog_buttons(dialog, "创建", icon_name="plus")
+        buttons = dialog_buttons(dialog, tr("创建"), icon_name="plus")
         confirm = next(item for item in buttons.buttons()
                        if buttons.buttonRole(item) == QDialogButtonBox.ButtonRole.AcceptRole)
         confirm.setEnabled(bool(self.collaborators.agents))
@@ -2357,11 +2372,11 @@ class Workbench(QMainWindow):
         chosen_baseline = baseline.currentData() or ""
 
         def done(path):
-            self._set_notice(f"已创建 worktree：{path.name}", success=True)
+            self._set_notice(tr("已创建 worktree：{0}", path.name), success=True)
             self.open_repo(path)
 
         self._action(
-            "正在创建 worktree…",
+            tr("正在创建 worktree…"),
             lambda: create_worktree(self.repo, self.collaborators, agent_id, module_name, chosen_baseline),
             done,
         )
@@ -2371,7 +2386,7 @@ class Workbench(QMainWindow):
         if snapshot is None or snapshot.is_main:
             return
         dialog = QDialog(self)
-        dialog.setWindowTitle("分配 worktree")
+        dialog.setWindowTitle(tr("分配 worktree"))
         dialog.setMinimumWidth(440)
         layout = QVBoxLayout(dialog)
         form = QFormLayout()
@@ -2382,12 +2397,12 @@ class Workbench(QMainWindow):
         if existing >= 0:
             agent_picker.setCurrentIndex(existing)
         module = QLineEdit(snapshot.module)
-        module.setPlaceholderText("这个 worktree 负责的完整模块")
+        module.setPlaceholderText(tr("这个 worktree 负责的完整模块"))
         form.addRow("Agent", agent_picker)
-        form.addRow("模块", module)
+        form.addRow(tr("模块"), module)
         layout.addLayout(form)
-        layout.addWidget(label("已有 Agent 的 worktree 只有在干净且没有新增提交时才能改派。", "quiet"))
-        buttons = dialog_buttons(dialog, "保存")
+        layout.addWidget(label(tr("已有 Agent 的 worktree 只有在干净且没有新增提交时才能改派。"), "quiet"))
+        buttons = dialog_buttons(dialog, tr("保存"))
         confirm = next(item for item in buttons.buttons()
                        if buttons.buttonRole(item) == QDialogButtonBox.ButtonRole.AcceptRole)
         confirm.setEnabled(bool(agent_picker.count()))
@@ -2399,10 +2414,10 @@ class Workbench(QMainWindow):
         module_name = module.text().strip()
 
         def done(_value):
-            self._set_notice("worktree 归属已保存", success=True)
+            self._set_notice(tr("worktree 归属已保存"), success=True)
 
         self._action(
-            "正在保存 worktree 归属…",
+            tr("正在保存 worktree 归属…"),
             lambda: assign_worktree(self.repo, self.collaborators, path, agent_id, module_name) or True,
             done,
         )
@@ -2412,9 +2427,9 @@ class Workbench(QMainWindow):
         if snapshot is None or snapshot.is_main:
             return
         if not self._confirm(
-            "清理 worktree",
-            f"清理 {snapshot.path.name} 及其分支 {snapshot.branch}？\n只有已经合并且工作区干净的 worktree 才能直接清理。",
-            "清理",
+            tr("清理 worktree"),
+            tr("清理 {0} 及其分支 {1}？\n只有已经合并且工作区干净的 worktree 才能直接清理。", snapshot.path.name, snapshot.branch),
+            tr("清理"),
         ):
             return
 
@@ -2423,40 +2438,40 @@ class Workbench(QMainWindow):
                 cleanup_worktree(self.repo, path, force=False)
                 return ""
             except GitFailure as error:
-                if "拒绝清理" in str(error):
+                if isinstance(error, CleanupRefused):
                     return str(error)
                 raise
 
         def checked(reason):
             if not reason:
-                self._set_notice("已清理 worktree 和已合并分支", success=True)
+                self._set_notice(tr("已清理 worktree 和已合并分支"), success=True)
                 return
             if self._confirm(
-                "强制清理 worktree",
-                f"{reason}\n\n强制清理会丢弃该 worktree 中尚未提交的改动，并强制删除它的分支。确定继续？",
-                "强制清理",
+                tr("强制清理 worktree"),
+                tr("{0}\n\n强制清理会丢弃该 worktree 中尚未提交的改动，并强制删除它的分支。确定继续？", reason),
+                tr("强制清理"),
             ):
                 self._action(
-                    "正在强制清理 worktree…",
+                    tr("正在强制清理 worktree…"),
                     lambda: cleanup_worktree(self.repo, path, force=True) or True,
-                    lambda _value: self._set_notice("已强制清理 worktree 和分支", success=True),
+                    lambda _value: self._set_notice(tr("已强制清理 worktree 和分支"), success=True),
                 )
             else:
-                self._set_notice("已取消清理")
+                self._set_notice(tr("已取消清理"))
 
-        self._action("正在检查 worktree…", attempt, checked)
+        self._action(tr("正在检查 worktree…"), attempt, checked)
 
     def _clear_claims(self):
         if self.repo is None or not self._confirm(
-            "清除文件登记", "清除当前主工作区和当前分支的全部待提交 Agent 登记？", "清除登记"
+            tr("清除文件登记"), tr("清除当前主工作区和当前分支的全部待提交 Agent 登记？"), tr("清除登记")
         ):
             return
 
         def done(count):
-            self._set_notice(f"已清除 {count} 个文件登记", success=True)
+            self._set_notice(tr("已清除 {0} 个文件登记", count), success=True)
 
         self._action(
-            "正在清除文件登记…",
+            tr("正在清除文件登记…"),
             lambda: ClaimStore(self.repo, self.collaborators).clear(),
             done,
         )
@@ -2464,20 +2479,20 @@ class Workbench(QMainWindow):
     def _create_branch(self):
         repo, head = self.repo, self.data.work.head
         dialog = QDialog(self)
-        dialog.setWindowTitle("新建分支")
+        dialog.setWindowTitle(tr("新建分支"))
         layout = QFormLayout(dialog)
         name = QLineEdit()
-        name.setPlaceholderText("例如 feature/driver")
-        layout.addRow("分支名", name)
-        switch = QCheckBox("创建后切换")
+        name.setPlaceholderText(tr("例如 feature/driver"))
+        layout.addRow(tr("分支名"), name)
+        switch = QCheckBox(tr("创建后切换"))
         switch.setChecked(True)
         layout.addRow(switch)
-        layout.addRow(dialog_buttons(dialog, "创建", icon_name="plus"))
+        layout.addRow(dialog_buttons(dialog, tr("创建"), icon_name="plus"))
         name.setFocus()
         if dialog.exec() == QDialog.DialogCode.Accepted:
             branch = name.text().strip()
             activate = switch.isChecked()
-            self._write(lambda: repo.create_branch(branch, activate, head), f"已创建分支 {branch}")
+            self._write(lambda: repo.create_branch(branch, activate, head), tr("已创建分支 {0}", branch))
 
     def _switch_branch(self):
         repo, head, branch = self.repo, self.data.work.head, self._branch()
@@ -2485,18 +2500,17 @@ class Workbench(QMainWindow):
                          if not snapshot.missing and snapshot.branch == branch.name
                          and snapshot.key != path_key(repo.root)), None)
         if occupied is not None:
-            self._set_notice(f"{branch.name} 正在 worktree 中检出，已打开 {occupied.path.name}", success=True)
+            self._set_notice(tr("{0} 正在 worktree 中检出，已打开 {1}", branch.name, occupied.path.name), success=True)
             self.open_repo(occupied.path)
             return
         store = ClaimStore(repo, self.collaborators)
         if store.has_current() and not self._confirm(
-            "保留文件登记",
-            f"当前分支 {head.branch} 还有 Agent 文件登记。\n切换后这些登记会在本分支保留但不生效，"
-            "切回来时会重新检查文件内容。继续切换？",
-            "继续切换",
+            tr("保留文件登记"),
+            tr("当前分支 {0} 还有 Agent 文件登记。\n切换后这些登记会在本分支保留但不生效，切回来时会重新检查文件内容。继续切换？", head.branch),
+            tr("继续切换"),
         ):
             return
-        self._write(lambda: repo.switch_branch(branch, head), f"已切换到 {branch.name}")
+        self._write(lambda: repo.switch_branch(branch, head), tr("已切换到 {0}", branch.name))
 
     def _confirm(self, title, body, action):
         dialog = QMessageBox(self)
@@ -2504,21 +2518,21 @@ class Workbench(QMainWindow):
         dialog.setTextFormat(Qt.TextFormat.PlainText)
         dialog.setText(body)
         accept = dialog.addButton(action, QMessageBox.ButtonRole.AcceptRole)
-        cancel = dialog.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        cancel = dialog.addButton(tr("取消"), QMessageBox.ButtonRole.RejectRole)
         dialog.setDefaultButton(cancel)
         dialog.exec()
         return dialog.clickedButton() is accept
 
     def _merge(self):
         repo, head, branch = self.repo, self.data.work.head, self._branch()
-        if self._confirm("合并本地分支", f"把 {branch.name} 合并到当前分支 {head.branch}？", "合并"):
-            self._write(lambda: repo.merge_branch(branch, head), f"已将 {branch.name} 合并到 {head.branch}")
+        if self._confirm(tr("合并本地分支"), tr("把 {0} 合并到当前分支 {1}？", branch.name, head.branch), tr("合并")):
+            self._write(lambda: repo.merge_branch(branch, head), tr("已将 {0} 合并到 {1}", branch.name, head.branch))
 
     def _delete_branch(self):
         repo, head, branch = self.repo, self.data.work.head, self._branch()
-        body = f"删除本地分支 {branch.name}？\nGit 会先检查它是否已合并到 {head.branch}。"
-        if self._confirm("删除本地分支", body, "删除分支"):
-            self._write(lambda: repo.delete_branch(branch, head), f"已删除本地分支 {branch.name}")
+        body = tr("删除本地分支 {0}？\nGit 会先检查它是否已合并到 {1}。", branch.name, head.branch)
+        if self._confirm(tr("删除本地分支"), body, tr("删除分支")):
+            self._write(lambda: repo.delete_branch(branch, head), tr("已删除本地分支 {0}", branch.name))
 
     def _external_editor_template(self) -> str:
         if self.settings is None:
@@ -2540,29 +2554,29 @@ class Workbench(QMainWindow):
         editors = detect_editors()
         menu = QMenu(self)
         for editor in editors:
-            action = menu.addAction(f"{editor.label} 打开")
+            action = menu.addAction(tr("{0} 打开", editor.label))
             action.triggered.connect(
                 lambda checked=False, eid=editor.id, choices=editors: self._launch_external_editor(eid, change, choices)
             )
         if editors:
             menu.addSeparator()
-        system_action = menu.addAction("系统默认程序")
+        system_action = menu.addAction(tr("系统默认程序"))
         system_action.triggered.connect(lambda: self._launch_external_editor("system", change))
         template = self._external_editor_template()
         if template:
-            custom_action = menu.addAction("自定义命令")
+            custom_action = menu.addAction(tr("自定义命令"))
             custom_action.setToolTip(template)
             custom_action.triggered.connect(
                 lambda: self._launch_external_editor("custom", change, template=template)
             )
-        configure_action = menu.addAction("修改自定义命令…" if template else "自定义命令…")
+        configure_action = menu.addAction(tr("修改自定义命令…") if template else tr("自定义命令…"))
         configure_action.triggered.connect(lambda: self._configure_external_editor(change))
         menu.exec(self.external_button.mapToGlobal(self.external_button.rect().bottomLeft()))
 
     def _configure_external_editor(self, change: FileChange):
         template, accepted = QInputDialog.getText(
-            self, "自定义外部编辑器",
-            "命令（{file} 为文件路径，{root} 为仓库根目录；未写占位符时自动追加文件路径）：",
+            self, tr("自定义外部编辑器"),
+            tr("命令（{file} 为文件路径，{root} 为仓库根目录；未写占位符时自动追加文件路径）："),
             text=self._external_editor_template(),
         )
         if not accepted or not template.strip():
@@ -2576,30 +2590,30 @@ class Workbench(QMainWindow):
             return
         label = next((editor.label for editor in (editors or ()) if editor.id == editor_id), "")
         if not label:
-            label = "系统默认程序" if editor_id == "system" else "自定义命令"
+            label = tr("系统默认程序") if editor_id == "system" else tr("自定义命令")
         try:
             launch_external_editor(
                 editor_id, self.repo.root / change.path, self.repo.root,
                 custom_template=template or self._external_editor_template(), editors=editors,
             )
         except ExternalEditorError as error:
-            QMessageBox.warning(self, "无法打开外部编辑器", str(error))
+            QMessageBox.warning(self, tr("无法打开外部编辑器"), str(error))
         else:
-            self._set_notice(f"已用 {label} 打开 {change.path}", success=True)
+            self._set_notice(tr("已用 {0} 打开 {1}", label, change.path), success=True)
 
     def _resolve(self):
         repo, state, path = self.repo, self.data.work, self._file().path
-        self._write(lambda: repo.mark_resolved(path, state), f"已将 {path} 暂存为冲突解决结果")
+        self._write(lambda: repo.mark_resolved(path, state), tr("已将 {0} 暂存为冲突解决结果", path))
 
     def _finish_merge(self):
         repo, state = self.repo, self.data.work
-        self._write(lambda: repo.finish_merge(state), "已创建合并提交")
+        self._write(lambda: repo.finish_merge(state), tr("已创建合并提交"))
 
     def _abort_merge(self):
         repo, state = self.repo, self.data.work
-        body = "取消后将尝试回到合并前的状态。本次合并中的冲突编辑可能会丢失。"
-        if self._confirm("取消合并", body, "确认取消合并"):
-            self._write(lambda: repo.abort_merge(state), "已取消合并")
+        body = tr("取消后将尝试回到合并前的状态。本次合并中的冲突编辑可能会丢失。")
+        if self._confirm(tr("取消合并"), body, tr("确认取消合并")):
+            self._write(lambda: repo.abort_merge(state), tr("已取消合并"))
 
     def _more_history(self):
         self.limit += _HISTORY_PAGE
@@ -2612,54 +2626,53 @@ class Workbench(QMainWindow):
         self.restore_feedback.setVisible(bool(text))
 
     def _restore_failed(self, error):
-        self._set_restore_feedback(f"恢复未完成。{error}", fail=True)
+        self._set_restore_feedback(tr("恢复未完成。{0}", error), fail=True)
 
     def _restore(self):
         repo, head, commit = self.repo, self.data.work.head, self._historical()
-        self._set_restore_feedback(f"正在检查是否可以恢复到 {commit.oid[:8]}…")
-        self._action("正在计算版本差异…", lambda: repo.plan_restore(commit, head),
+        self._set_restore_feedback(tr("正在检查是否可以恢复到 {0}…", commit.oid[:8]))
+        self._action(tr("正在计算版本差异…"), lambda: repo.plan_restore(commit, head),
                      lambda plan: self._confirm_restore(repo, plan), failed=self._restore_failed)
 
     def _confirm_restore(self, repo, plan):
         target = plan.target.oid[:8]
         if not plan.files:
-            self._set_notice("无需恢复")
-            self._set_restore_feedback(f"当前文件已与 {target} 一致。")
+            self._set_notice(tr("无需恢复"))
+            self._set_restore_feedback(tr("当前文件已与 {0} 一致。", target))
             return
         dialog = QDialog(self)
-        dialog.setWindowTitle("恢复到指定版本")
+        dialog.setWindowTitle(tr("恢复到指定版本"))
         dialog.resize(690, 480)
         layout = QVBoxLayout(dialog)
         heading = label(f"{plan.target.oid[:8]} · {plan.target.subject}", "sectionTitle")
         heading.setWordWrap(True)
         layout.addWidget(heading)
         summary = label(
-            f"{plan.head.branch} 当前 HEAD {plan.head.oid[:8]}。将按 {target} 恢复并新增一条提交。"
-            f"以下 {len(plan.files)} 个文件将变动。"
+            tr("{0} 当前 HEAD {1}。将按 {2} 恢复并新增一条提交。以下 {3} 个文件将变动。", plan.head.branch, plan.head.oid[:8], target, len(plan.files))
         )
         summary.setWordWrap(True)
         layout.addWidget(summary)
         files = DiffView()
         files.display("\n".join(f"{_ACTION_NAMES.get(kind, kind)}   {path}" for kind, path in plan.files))
         layout.addWidget(files, 1)
-        controls = dialog_buttons(dialog, "确认恢复", icon_name="restore")
+        controls = dialog_buttons(dialog, tr("确认恢复"), icon_name="restore")
         cancel = controls.button(QDialogButtonBox.StandardButton.Cancel)
         cancel.setDefault(True)
         cancel.setFocus()
         layout.addWidget(controls)
-        self._set_restore_feedback(f"等待确认恢复到 {target}。")
+        self._set_restore_feedback(tr("等待确认恢复到 {0}。", target))
         if dialog.exec() != QDialog.DialogCode.Accepted:
-            self._set_notice("已取消版本恢复")
-            self._set_restore_feedback(f"已取消恢复到 {target}。")
+            self._set_notice(tr("已取消版本恢复"))
+            self._set_restore_feedback(tr("已取消恢复到 {0}。", target))
             return
 
         def done(result):
-            self._set_notice(f"已恢复到 {target}，并创建恢复提交", result.output)
+            self._set_notice(tr("已恢复到 {0}，并创建恢复提交", target), result.output)
             self._restore_refresh_pending = True
-            self._set_restore_feedback("恢复提交已创建，正在定位当前 HEAD…")
+            self._set_restore_feedback(tr("恢复提交已创建，正在定位当前 HEAD…"))
 
-        self._set_restore_feedback(f"正在恢复到 {target}…")
-        self._action("正在恢复版本…", lambda: repo.restore(plan), done, failed=self._restore_failed)
+        self._set_restore_feedback(tr("正在恢复到 {0}…", target))
+        self._action(tr("正在恢复版本…"), lambda: repo.restore(plan), done, failed=self._restore_failed)
 
     def _set_remote_feedback(self, text, *, fail=False, success=False):
         colors = ("#ffb4bc", "#462d39") if fail else ("#9ce6cb", "#193932") if success else ("#c5d8ff", "#223756")
@@ -2671,18 +2684,18 @@ class Workbench(QMainWindow):
 
     def _manage_remotes(self):
         repo = self.repo
-        self._action("正在读取远程仓库…", repo.remotes, lambda remotes: self._remote_dialog(repo, remotes))
+        self._action(tr("正在读取远程仓库…"), repo.remotes, lambda remotes: self._remote_dialog(repo, remotes))
 
     def _remote_dialog(self, repo, remotes, *, after_add=None):
         dialog = RemoteDialog(self, remotes, self.recent_projects.remote_for(repo.root))
         if dialog.exec() != QDialog.DialogCode.Accepted:
-            self._set_notice("已关闭远程仓库设置")
+            self._set_notice(tr("已关闭远程仓库设置"))
             return
         existing = dialog.selected_remote()
         if existing:
             saved = self.recent_projects.remember_remote(repo.root, existing.name)
             self._show_remotes(remotes)
-            notice = f"当前项目的默认推送远程为 {existing.name}" if saved else "当前项目的推送偏好保存失败。"
+            notice = tr("当前项目的默认推送远程为 {0}", existing.name) if saved else tr("当前项目的推送偏好保存失败。")
             self._set_notice(notice, fail=not saved, success=saved)
             return
 
@@ -2691,15 +2704,15 @@ class Workbench(QMainWindow):
         def added():
             self._show_remotes(None)
             if not self.recent_projects.remember_remote(repo.root, name):
-                self._set_notice(f"已添加远程 {name}。默认推送偏好保存失败。", fail=True)
+                self._set_notice(tr("已添加远程 {0}。默认推送偏好保存失败。", name), fail=True)
             if after_add:
                 after_add()
 
-        self._write(lambda: repo.add_remote(name, url), f"已添加远程 {name}", after=added)
+        self._write(lambda: repo.add_remote(name, url), tr("已添加远程 {0}", name), after=added)
 
     def _choose_push(self):
         repo, head = self.repo, self.data.work.head
-        self._action("正在读取推送目标…", lambda: repo.push_context(head), lambda context: self._push_dialog(repo, context))
+        self._action(tr("正在读取推送目标…"), lambda: repo.push_context(head), lambda context: self._push_dialog(repo, context))
 
     def _push_dialog(self, repo, context):
         if not context.remotes:
@@ -2707,21 +2720,21 @@ class Workbench(QMainWindow):
             return
         dialog = PushDialog(self, context, self.recent_projects.remote_for(repo.root))
         if dialog.exec() != QDialog.DialogCode.Accepted:
-            self._set_notice("已取消推送")
+            self._set_notice(tr("已取消推送"))
             return
         request = dialog.request()
         target = f"{request.remote.name}/{request.branch}"
         self._remote_operation = "push"
-        waiting = f"正在向 {target} 推送 {request.head.oid[:8]}…"
+        waiting = tr("正在向 {0} 推送 {1}…", target, request.head.oid[:8])
         self._set_remote_feedback(waiting)
 
         def done(result):
             self._remote_operation = ""
             flags = [line[0] for line in result.stdout.splitlines() if line[1:2] == "\t"]
-            outcome = "远程已是此版本" if flags and all(flag == "=" for flag in flags) else "推送成功"
+            outcome = tr("远程已是此版本") if flags and all(flag == "=" for flag in flags) else tr("推送成功")
             message = f"{outcome} · {target}"
             if not self.recent_projects.remember_remote(repo.root, request.remote.name):
-                message += " · 默认推送偏好保存失败"
+                message += tr(" · 默认推送偏好保存失败")
             self._update_remote_target()
             self._set_notice(message, result.output, success=True)
             self._set_remote_feedback(message, success=True)
@@ -2734,7 +2747,7 @@ class Workbench(QMainWindow):
 
     def _choose_pull(self):
         repo, head = self.repo, self.data.work.head
-        self._action("正在读取拉取来源…", lambda: repo.pull_context(head), lambda context: self._pull_dialog(repo, context),
+        self._action(tr("正在读取拉取来源…"), lambda: repo.pull_context(head), lambda context: self._pull_dialog(repo, context),
                      failed=lambda error: self._set_remote_feedback(str(error), fail=True))
 
     def _pull_dialog(self, repo, context):
@@ -2743,17 +2756,17 @@ class Workbench(QMainWindow):
             return
         dialog = PullDialog(self, context, self.recent_projects.remote_for(repo.root))
         if dialog.exec() != QDialog.DialogCode.Accepted:
-            self._set_notice("已取消拉取")
+            self._set_notice(tr("已取消拉取"))
             return
         request = dialog.request()
         target = f"{request.remote.name}/{request.branch.removeprefix('refs/heads/')}"
-        waiting = f"正在从 {target} 拉取到 {request.head.branch}…"
+        waiting = tr("正在从 {0} 拉取到 {1}…", target, request.head.branch)
         self._remote_operation = "pull"
         self._set_remote_feedback(waiting)
 
         def done(result):
             self._remote_operation = ""
-            outcome = "本地已包含远程提交" if "Already up to date." in result.stdout else "拉取成功"
+            outcome = tr("本地已包含远程提交") if "Already up to date." in result.stdout else tr("拉取成功")
             message = f"{outcome} · {target} → {request.head.branch}"
             self._set_notice(message, result.output, success=True)
             self._set_remote_feedback(message, success=True)
@@ -2769,20 +2782,20 @@ class Workbench(QMainWindow):
 
         def edit(values):
             dialog = QDialog(self)
-            dialog.setWindowTitle("当前仓库的提交身份")
+            dialog.setWindowTitle(tr("当前仓库的提交身份"))
             layout = QFormLayout(dialog)
             name, email = (QLineEdit(value) for value in values)
             email.setMinimumWidth(260)
-            layout.addRow("姓名", name)
-            layout.addRow("邮箱", email)
-            layout.addRow(dialog_buttons(dialog, "保存", icon_name="check"))
+            layout.addRow(tr("姓名"), name)
+            layout.addRow(tr("邮箱"), email)
+            layout.addRow(dialog_buttons(dialog, tr("保存"), icon_name="check"))
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 new_name, new_email = name.text(), email.text()
-                self._write(lambda: repo.save_identity(new_name, new_email), "已保存当前仓库的提交身份")
+                self._write(lambda: repo.save_identity(new_name, new_email), tr("已保存当前仓库的提交身份"))
             else:
-                self._set_notice("已关闭提交身份设置")
+                self._set_notice(tr("已关闭提交身份设置"))
 
-        self._action("正在读取提交身份…", repo.identity, edit)
+        self._action(tr("正在读取提交身份…"), repo.identity, edit)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -2795,7 +2808,7 @@ class Workbench(QMainWindow):
 
     def closeEvent(self, event):
         if self._busy:
-            self._set_notice("Git 操作正在执行，完成后可以关闭窗口。")
+            self._set_notice(tr("Git 操作正在执行，完成后可以关闭窗口。"))
             event.ignore()
         else:
             self.timer.stop()

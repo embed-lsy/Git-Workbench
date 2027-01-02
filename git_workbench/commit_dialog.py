@@ -8,11 +8,12 @@ from .collaboration import Agent, AgentTrailerConflict, Collaborators, agent_tra
 from .widgets import dialog_buttons, label
 
 
+from .i18n import tr
 class CommitDialog(QDialog):
     def __init__(self, parent, branch: str, file_count: int, message: str, collaborators: Collaborators,
                  *, forced_agent: Agent | None = None, attribution_error: str = ""):
         super().__init__(parent)
-        self.setWindowTitle("确认提交")
+        self.setWindowTitle(tr("确认提交"))
         self.setMinimumWidth(490)
         self._message = message
         self._forced_agent = forced_agent
@@ -21,10 +22,10 @@ class CommitDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(12)
-        layout.addWidget(label(f"{branch} · {file_count} 个文件", "sectionTitle"))
+        layout.addWidget(label(tr("{0} · {1} 个文件", branch, file_count), "sectionTitle"))
 
         choices = QHBoxLayout()
-        self.mine = QRadioButton("我 · 本人提交")
+        self.mine = QRadioButton(tr("我 · 本人提交"))
         self.agent = QRadioButton("Agent")
         choices.addWidget(self.mine)
         choices.addWidget(self.agent)
@@ -35,15 +36,15 @@ class CommitDialog(QDialog):
         fields = QFormLayout(self.agent_fields)
         fields.setContentsMargins(0, 0, 0, 0)
         self.agent_picker = QComboBox()
-        self.agent_picker.setAccessibleName("选择 Agent")
-        self.agent_picker.setPlaceholderText("请选择本次使用的 Agent")
-        fields.addRow("选择 Agent", self.agent_picker)
+        self.agent_picker.setAccessibleName(tr("选择 Agent"))
+        self.agent_picker.setPlaceholderText(tr("请选择本次使用的 Agent"))
+        fields.addRow(tr("选择 Agent"), self.agent_picker)
         layout.addWidget(self.agent_fields)
 
         self.detail = label("", "quiet")
         self.detail.setWordWrap(True)
         layout.addWidget(self.detail)
-        buttons = dialog_buttons(self, "确认提交", safe_default=True)
+        buttons = dialog_buttons(self, tr("确认提交"), safe_default=True)
         self.confirm = next(item for item in buttons.buttons()
                             if buttons.buttonRole(item) == QDialogButtonBox.ButtonRole.AcceptRole)
         layout.addWidget(buttons)
@@ -118,22 +119,21 @@ class CommitDialog(QDialog):
         if self._attribution_error:
             detail = self._attribution_error
         elif self._forced_agent is not None:
-            detail = (f"已按文件登记或 worktree 归属自动使用「{self._forced_agent.name}」，"
-                      f"提交说明会写入 Assisted-by: {self._forced_agent.name}。作者仍是你本人。")
+            detail = (tr("已按文件登记或 worktree 归属自动使用「{0}」，提交说明会写入 Assisted-by: {1}。作者仍是你本人。", self._forced_agent.name, self._forced_agent.name))
         elif self.mine.isChecked() and self._message_has_agent_trailer():
-            detail = "提交说明已有 Agent 标记，与本人提交冲突。请清除该标记。"
+            detail = tr("提交说明已有 Agent 标记，与本人提交冲突。请清除该标记。")
         elif not self._agents:
-            detail = "可在「设置 → 协作者」添加 Agent。"
+            detail = tr("可在「设置 → 协作者」添加 Agent。")
         elif agent is None and self.agent.isChecked():
-            detail = "请选择本次使用的 Agent。"
+            detail = tr("请选择本次使用的 Agent。")
         elif conflict:
-            detail = "提交说明中已经包含其他或冲突的 Agent 标记，请修改后再提交。"
+            detail = tr("提交说明中已经包含其他或冲突的 Agent 标记，请修改后再提交。")
         elif agent is not None:
-            detail = f"提交说明末尾会写入 Assisted-by: {agent.name}。作者和提交者仍记录你本人的 Git 身份。"
+            detail = tr("提交说明末尾会写入 Assisted-by: {0}。作者和提交者仍记录你本人的 Git 身份。", agent.name)
         elif self.mine.isChecked():
-            detail = "提交作者和提交者都记录你本人的 Git 身份。"
+            detail = tr("提交作者和提交者都记录你本人的 Git 身份。")
         else:
-            detail = "请选择这次提交的归属：本人，或一个 Agent。"
+            detail = tr("请选择这次提交的归属：本人，或一个 Agent。")
         self.detail.setText(detail)
         self.detail.setVisible(bool(detail))
         self.confirm.setEnabled(self.can_submit())

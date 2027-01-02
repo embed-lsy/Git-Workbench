@@ -9,9 +9,10 @@ from datetime import date, timedelta
 from .gitrepo import Commit, CommitActivity
 
 
+from .i18n import tr
 DEFAULT_AGENT_NAMES = ("ChatGPT", "DeepSeek", "Trae", "ZCode")
 FIXED_ROLES = ("mine", "other", "unknown")
-FIXED_ROLE_NAMES = {"mine": "我的", "other": "其他", "unknown": "待归类"}
+FIXED_ROLE_NAMES = {"mine": tr("我的"), "other": tr("其他"), "unknown": tr("待归类")}
 FIXED_ROLE_COLORS = {"mine": "#63adff", "other": "#96b0b0", "unknown": "#a0a0a0"}
 AGENT_ROLE_COLORS = ("#c29bf2", "#4dd4ba", "#efbf6d", "#ee8b9e", "#6dcfed", "#b4ce84", "#b695f3")
 AGENT_TRAILER_RE = re.compile(r"(?im)^Agent:\s*([^\r\n]+?)\s*$")
@@ -87,9 +88,9 @@ def _assisted_by_value(agent_name: str, model: str) -> str:
     name = (agent_name or "").strip()
     model = (model or "").strip()
     if not name or any(char in name for char in "\r\n:<>") or any(ord(char) < 32 for char in name):
-        raise ValueError("Agent 显示名无效：不能为空，也不能包含冒号、尖括号或换行。")
+        raise ValueError(tr("Agent 显示名无效：不能为空，也不能包含冒号、尖括号或换行。"))
     if any(char in model for char in "\r\n<>") or any(ord(char) < 32 for char in model):
-        raise ValueError("模型版本无效：不能包含换行、尖括号或控制字符。")
+        raise ValueError(tr("模型版本无效：不能包含换行、尖括号或控制字符。"))
     return f"{name}:{model}" if model else name
 
 
@@ -99,13 +100,13 @@ def append_assisted_by(message: str, agent_name: str, model: str = "", *, legacy
     declared = {name.casefold() for name, _model in assisted_by_trailers(message)}
     if declared:
         if declared != {agent_name.strip().casefold()}:
-            raise AgentTrailerConflict("提交说明中已经包含其他或冲突的 Assisted-by 标记。")
+            raise AgentTrailerConflict(tr("提交说明中已经包含其他或冲突的 Assisted-by 标记。"))
         return message
     legacy = {item.casefold() for item in agent_trailers(message)}
     if legacy:
         if legacy_id and legacy == {legacy_id.strip().casefold()}:
             return message
-        raise AgentTrailerConflict("提交说明中已经包含其他或冲突的 Agent 标记。")
+        raise AgentTrailerConflict(tr("提交说明中已经包含其他或冲突的 Agent 标记。"))
     body = (message or "").rstrip()
     line = f"Assisted-by: {value}"
     return f"{body}\n\n{line}" if body else line
@@ -345,7 +346,7 @@ class ActivityReport:
 
 
 def module_name(path: str) -> str:
-    return path.split("/", 1)[0] if "/" in path else "根目录"
+    return path.split("/", 1)[0] if "/" in path else tr("根目录")
 
 
 def activity_report(data: tuple[CommitActivity, ...], profile: Collaborators, start: str, end: str) -> ActivityReport:

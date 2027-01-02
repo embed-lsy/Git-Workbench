@@ -257,6 +257,7 @@ export type WebviewToHostMessage =
 
 export type HostToWebviewMessage =
   | { type: "state"; state: TaskPanelState | null; error?: string }
+  | { type: "language"; language: "en" | "zh" }
   | { type: "error"; message: string }
   | { type: "notice"; message: string }
   | { type: "busy"; busy: boolean }

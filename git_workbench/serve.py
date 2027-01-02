@@ -38,6 +38,7 @@ from .worktrees import (
 )
 
 
+from .i18n import tr
 SCHEMA_VERSION = 4
 _HISTORY_LIMIT_DEFAULT = 60
 _HISTORY_LIMIT_MAX = 200
@@ -69,11 +70,11 @@ def save_profile(repo_root: Path | str, profile: Collaborators) -> None:
     try:
         settings = _profile_settings()
     except ImportError as error:
-        raise GitFailure("当前环境无法保存本机归类。") from error
+        raise GitFailure(tr("当前环境无法保存本机归类。")) from error
     from .recent_projects import RecentProjects
 
     if not RecentProjects(settings).remember_collaborators(repo_root, profile):
-        raise GitFailure("无法保存本机归类，请检查本地设置是否可写。")
+        raise GitFailure(tr("无法保存本机归类，请检查本地设置是否可写。"))
 
 
 def task_payload(snapshot: TaskSnapshot) -> dict:
@@ -188,14 +189,14 @@ def _graph_rows(commits: tuple[Commit, ...], roles: tuple[str, ...],
 def _history_limit(params: dict) -> int:
     raw = params.get("limit", _HISTORY_LIMIT_DEFAULT)
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
-        raise ValueError("历史条数无效。")
+        raise ValueError(tr("历史条数无效。"))
     return min(raw, _HISTORY_LIMIT_MAX)
 
 
 def _local_branches(repo: Repository, current: str | None) -> list[dict]:
     data = repo._git(
         "for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads",
-        purpose="无法读取本地分支。",
+        purpose=tr("无法读取本地分支。"),
     ).stdout
     branches = []
     for line in data.splitlines():
@@ -279,13 +280,13 @@ def history_payload(repo: Repository, profile: Collaborators, limit: int) -> dic
 def _find_commit(repo: Repository, oid: object) -> Commit:
     value = str(oid or "").strip()
     if not _OID_PATTERN.fullmatch(value):
-        raise GitFailure("提交编号无效。")
+        raise GitFailure(tr("提交编号无效。"))
     try:
         commits = repo._read_commits("--max-count=1", value)
     except GitFailure as error:
-        raise GitFailure("找不到指定的提交。") from error
+        raise GitFailure(tr("找不到指定的提交。")) from error
     if not commits:
-        raise GitFailure("找不到指定的提交。")
+        raise GitFailure(tr("找不到指定的提交。"))
     return commits[0]
 
 
@@ -302,14 +303,14 @@ def _expected_head(params: dict, missing: str) -> Head:
 
 def _local_branch(repo: Repository, value: object) -> Branch:
     if not isinstance(value, str) or not value.strip() or value.strip().startswith("-"):
-        raise GitFailure("请选择有效的本地分支。")
+        raise GitFailure(tr("请选择有效的本地分支。"))
     name = value.strip()
     result = repo._git(
         "rev-parse", "--verify", f"refs/heads/{name}", allowed=(0, 128),
-        purpose="无法读取本地分支。",
+        purpose=tr("无法读取本地分支。"),
     )
     if result.code != 0:
-        raise GitFailure(f"找不到本地分支 {name}。")
+        raise GitFailure(tr("找不到本地分支 {0}。", name))
     return Branch(name, result.stdout.strip())
 
 
@@ -340,9 +341,9 @@ def commit_files_payload(repo: Repository, oid: object) -> dict:
 def _repo_path(value: object) -> str:
     if (not isinstance(value, str) or not value or "\x00" in value or "\\" in value
             or value.startswith("/") or re.match(r"^[A-Za-z]:", value)):
-        raise GitFailure("文件路径无效。")
+        raise GitFailure(tr("文件路径无效。"))
     if any(part in ("", ".", "..") for part in value.split("/")):
-        raise GitFailure("文件路径无效。")
+        raise GitFailure(tr("文件路径无效。"))
     return value
 
 
@@ -352,16 +353,16 @@ def _missing_text() -> dict:
 
 def _text_at(repo: Repository, revision: str, path: str) -> dict:
     spec = f"{revision}:{path}"
-    size = repo._git("cat-file", "-s", spec, allowed=(0, 128), purpose="无法读取提交中的文件内容。")
+    size = repo._git("cat-file", "-s", spec, allowed=(0, 128), purpose=tr("无法读取提交中的文件内容。"))
     if size.code != 0:
         return _missing_text()
     try:
         byte_size = int(size.stdout.strip())
     except ValueError as error:
-        raise GitFailure("无法读取提交中的文件内容。", size.output) from error
+        raise GitFailure(tr("无法读取提交中的文件内容。"), size.output) from error
     if byte_size > _MAX_DIFF_BYTES:
         return {"exists": True, "text": "", "binary": False, "tooLarge": True}
-    result = repo._git("show", spec, allowed=(0, 128), purpose="无法读取提交中的文件内容。")
+    result = repo._git("show", spec, allowed=(0, 128), purpose=tr("无法读取提交中的文件内容。"))
     if result.code != 0:
         return _missing_text()
     text = result.stdout
@@ -375,7 +376,7 @@ def commit_file_content_payload(repo: Repository, params: dict) -> dict:
     path = _repo_path(params.get("path"))
     target = next((item for item in repo.commit_files(commit) if item.path == path), None)
     if target is None:
-        raise GitFailure("该文件不在提交的变更列表中。")
+        raise GitFailure(tr("该文件不在提交的变更列表中。"))
     before = (_missing_text() if not commit.parents or target.status == "A"
               else _text_at(repo, commit.parents[0], target.original or target.path))
     after = _missing_text() if target.status == "D" else _text_at(repo, commit.oid, target.path)
@@ -417,14 +418,14 @@ def _agent_payload(profile: Collaborators, agent: Agent) -> dict:
 def commit_context_payload(repo: Repository, profile: Collaborators, params: dict) -> dict:
     raw_paths = params.get("paths") or []
     if not isinstance(raw_paths, list) or any(not isinstance(path, str) for path in raw_paths):
-        raise ValueError("路径列表无效。")
+        raise ValueError(tr("路径列表无效。"))
     work = repo.state()
     by_path = {change.path: change for change in work.changes}
     requested = tuple(dict.fromkeys(raw_paths))
     selected = tuple(by_path[path] for path in requested if path in by_path)
     missing = any(path not in by_path for path in requested)
     if missing:
-        context_error = "所选文件的状态已变化，请检查工作区后再提交。"
+        context_error = tr("所选文件的状态已变化，请检查工作区后再提交。")
         forced = None
         pending: tuple[tuple[str, int], ...] = ()
     else:
@@ -440,7 +441,7 @@ def commit_context_payload(repo: Repository, profile: Collaborators, params: dic
         "operation": work.operation or "",
         "changes": [_change_payload(change) for change in work.changes],
         "identities": {
-            "mine": {"id": "me", "name": "我 · 本人提交", "color": profile.role_color("mine")},
+            "mine": {"id": "me", "name": tr("我 · 本人提交"), "color": profile.role_color("mine")},
             "agents": [_agent_payload(profile, agent) for agent in profile.agents],
         },
         "attribution": {
@@ -455,27 +456,27 @@ def commit_payload(repo: Repository, profile: Collaborators, params: dict) -> di
     raw_paths = params.get("paths")
     if (not isinstance(raw_paths, list) or not raw_paths
             or any(not isinstance(path, str) or not path for path in raw_paths)):
-        raise GitFailure("请勾选文件并填写提交说明。")
+        raise GitFailure(tr("请勾选文件并填写提交说明。"))
     raw_message = params.get("message")
     if not isinstance(raw_message, str) or not raw_message.strip():
-        raise GitFailure("请填写提交说明。")
+        raise GitFailure(tr("请填写提交说明。"))
     message = raw_message.strip()
     identity = params.get("identity")
     if not isinstance(identity, dict) or identity.get("kind") not in ("me", "agent"):
-        raise GitFailure("提交前请选择身份。")
+        raise GitFailure(tr("提交前请选择身份。"))
     expected_raw = params.get("expectedHead")
     if not isinstance(expected_raw, dict):
-        raise GitFailure("提交基线缺失，请刷新后重试。")
+        raise GitFailure(tr("提交基线缺失，请刷新后重试。"))
     branch = expected_raw.get("branch")
     oid = expected_raw.get("oid")
     if (branch is not None and not isinstance(branch, str)) or not isinstance(oid, str) or not oid:
-        raise GitFailure("提交基线缺失，请刷新后重试。")
+        raise GitFailure(tr("提交基线缺失，请刷新后重试。"))
     expected = Head(branch, oid)
     work = repo.state()
     by_path = {change.path: change for change in work.changes}
     requested = tuple(dict.fromkeys(raw_paths))
     if any(path not in by_path for path in requested):
-        raise GitFailure("所选文件的状态已变化，请检查工作区后再提交。")
+        raise GitFailure(tr("所选文件的状态已变化，请检查工作区后再提交。"))
     selected = tuple(by_path[path] for path in requested)
     context = commit_context(repo, profile, selected)
     if context.error:
@@ -484,18 +485,18 @@ def commit_payload(repo: Repository, profile: Collaborators, params: dict) -> di
         agent = context.agent
         assert agent is not None
         if identity.get("kind") != "agent" or str(identity.get("id") or "").casefold() != agent.id.casefold():
-            raise GitFailure(f"所选文件已归属 Agent「{agent.name}」，提交前请选择该身份。")
+            raise GitFailure(tr("所选文件已归属 Agent「{0}」，提交前请选择该身份。", agent.name))
     elif identity.get("kind") == "me":
         if assisted_by_trailers(message) or agent_trailers(message):
-            raise GitFailure("提交说明已有 Agent 标记，与本人提交冲突。请清除该标记。")
+            raise GitFailure(tr("提交说明已有 Agent 标记，与本人提交冲突。请清除该标记。"))
         agent = None
     else:
         agent_id = str(identity.get("id") or "").strip()
         if not agent_id:
-            raise GitFailure("请选择本次使用的 Agent。")
+            raise GitFailure(tr("请选择本次使用的 Agent。"))
         agent = next((item for item in profile.agents if item.id.casefold() == agent_id.casefold()), None)
         if agent is None:
-            raise GitFailure("所选 Agent 已不在协作者名单中。")
+            raise GitFailure(tr("所选 Agent 已不在协作者名单中。"))
     final_message = attributed_message(message, agent) if agent is not None else message
     repo.commit_selected(requested, final_message, expected)
     if context.agent is not None and context.automatic:
@@ -519,17 +520,17 @@ def _head_payload(head: Head) -> dict:
 def branch_create_payload(repo: Repository, params: dict) -> dict:
     raw_name = params.get("name")
     if not isinstance(raw_name, str) or not raw_name.strip():
-        raise GitFailure("请输入有效的分支名。")
+        raise GitFailure(tr("请输入有效的分支名。"))
     name = raw_name.strip()
     switch = params.get("switch")
     if not isinstance(switch, bool):
-        raise ValueError("分支创建选项无效。")
-    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+        raise ValueError(tr("分支创建选项无效。"))
+    expected = _expected_head(params, tr("操作基线缺失，请刷新后重试。"))
     raw_start = params.get("startOid")
     start_oid = ""
     if raw_start not in (None, ""):
         if not isinstance(raw_start, str):
-            raise GitFailure("提交编号无效。")
+            raise GitFailure(tr("提交编号无效。"))
         start_oid = _find_commit(repo, raw_start).oid
     repo.create_branch(name, switch, expected, start_oid)
     head = repo.state().head
@@ -543,12 +544,12 @@ def branch_create_payload(repo: Repository, params: dict) -> dict:
 
 def branch_switch_payload(repo: Repository, params: dict) -> dict:
     branch = _local_branch(repo, params.get("name"))
-    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    expected = _expected_head(params, tr("操作基线缺失，请刷新后重试。"))
     current = repo.state().head
     if current.branch == branch.name:
-        raise GitFailure(f"当前已经位于分支 {branch.name}。")
+        raise GitFailure(tr("当前已经位于分支 {0}。", branch.name))
     if _branch_checked_out_elsewhere(repo, branch.name):
-        raise GitFailure(f"分支 {branch.name} 正在其他 worktree 中检出，无法在当前工作区重复切换。")
+        raise GitFailure(tr("分支 {0} 正在其他 worktree 中检出，无法在当前工作区重复切换。", branch.name))
     repo.switch_branch(branch, expected)
     head = repo.state().head
     return {"schemaVersion": SCHEMA_VERSION, "name": branch.name, "head": _head_payload(head)}
@@ -556,7 +557,7 @@ def branch_switch_payload(repo: Repository, params: dict) -> dict:
 
 def branch_merge_payload(repo: Repository, params: dict) -> dict:
     branch = _local_branch(repo, params.get("name"))
-    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    expected = _expected_head(params, tr("操作基线缺失，请刷新后重试。"))
     repo.merge_branch(branch, expected)
     head = repo.state().head
     return {"schemaVersion": SCHEMA_VERSION, "name": branch.name, "head": _head_payload(head)}
@@ -564,11 +565,11 @@ def branch_merge_payload(repo: Repository, params: dict) -> dict:
 
 def branch_delete_payload(repo: Repository, params: dict) -> dict:
     branch = _local_branch(repo, params.get("name"))
-    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    expected = _expected_head(params, tr("操作基线缺失，请刷新后重试。"))
     if expected.branch == branch.name:
-        raise GitFailure("不能删除当前分支。")
+        raise GitFailure(tr("不能删除当前分支。"))
     if _branch_checked_out_elsewhere(repo, branch.name):
-        raise GitFailure(f"分支 {branch.name} 正在 worktree 中检出，无法删除。")
+        raise GitFailure(tr("分支 {0} 正在 worktree 中检出，无法删除。", branch.name))
     repo.delete_branch(branch, expected)
     head = repo.state().head
     return {"schemaVersion": SCHEMA_VERSION, "name": branch.name, "head": _head_payload(head)}
@@ -576,7 +577,7 @@ def branch_delete_payload(repo: Repository, params: dict) -> dict:
 
 def restore_plan_payload(repo: Repository, params: dict) -> dict:
     commit = _find_commit(repo, params.get("oid"))
-    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    expected = _expected_head(params, tr("操作基线缺失，请刷新后重试。"))
     plan = repo.plan_restore(commit, expected)
     return {
         "schemaVersion": SCHEMA_VERSION,
@@ -592,7 +593,7 @@ def restore_plan_payload(repo: Repository, params: dict) -> dict:
 
 def restore_payload(repo: Repository, params: dict) -> dict:
     commit = _find_commit(repo, params.get("oid"))
-    expected = _expected_head(params, "操作基线缺失，请刷新后重试。")
+    expected = _expected_head(params, tr("操作基线缺失，请刷新后重试。"))
     plan = repo.plan_restore(commit, expected)
     changed = bool(plan.files)
     if changed:
@@ -611,9 +612,9 @@ def classify_commit_payload(repo: Repository, profile: Collaborators, params: di
     commit = _find_commit(repo, params.get("oid"))
     role = params.get("role")
     if not isinstance(role, str):
-        raise ValueError("归类无效。")
+        raise ValueError(tr("归类无效。"))
     if role and role not in profile.role_order():
-        raise GitFailure("未知归类，请重新选择。")
+        raise GitFailure(tr("未知归类，请重新选择。"))
     overrides = dict(profile.overrides)
     if role:
         overrides[commit.oid] = role
@@ -641,7 +642,7 @@ class SidecarService:
 
     def _require_repo(self) -> Repository:
         if self.repo is None:
-            raise GitFailure("尚未打开仓库。")
+            raise GitFailure(tr("尚未打开仓库。"))
         return self.repo
 
     def _profile(self) -> Collaborators:
@@ -709,17 +710,17 @@ class SidecarService:
             return restore_plan_payload(self._require_repo(), params)
         if method == "restore_commit":
             return restore_payload(self._require_repo(), params)
-        raise ValueError(f"不支持的操作：{method}")
+        raise ValueError(tr("不支持的操作：{0}", method))
 
 
 def handle_request(service: SidecarService, request: object) -> dict:
     if not isinstance(request, dict):
-        return {"id": None, "ok": False, "error": "请求格式无效。", "details": ""}
+        return {"id": None, "ok": False, "error": tr("请求格式无效。"), "details": ""}
     request_id = request.get("id")
     method = request.get("method")
     params = request.get("params") or {}
     if not isinstance(method, str) or not isinstance(params, dict):
-        return {"id": request_id, "ok": False, "error": "请求格式无效。", "details": ""}
+        return {"id": request_id, "ok": False, "error": tr("请求格式无效。"), "details": ""}
     try:
         result = service.dispatch(method, params)
         return {"id": request_id, "ok": True, "result": result}
@@ -729,7 +730,7 @@ def handle_request(service: SidecarService, request: object) -> dict:
         return {"id": request_id, "ok": False, "error": str(error), "details": ""}
     except Exception as error:  # pragma: no cover - defensive boundary for malformed external state
         traceback.print_exc(file=sys.stderr)
-        return {"id": request_id, "ok": False, "error": f"侧车服务内部错误：{error}", "details": ""}
+        return {"id": request_id, "ok": False, "error": tr("侧车服务内部错误：{0}", error), "details": ""}
 
 
 def _configure_stdio() -> None:
@@ -742,8 +743,8 @@ def _configure_stdio() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="git workbench serve", description="Git 工作台编辑器扩展侧车服务")
-    parser.add_argument("--repo", default="", help="启动时加载的仓库路径")
+    parser = argparse.ArgumentParser(prog="git workbench serve", description=tr("Git 工作台编辑器扩展侧车服务"))
+    parser.add_argument("--repo", default="", help=tr("启动时加载的仓库路径"))
     args = parser.parse_args(argv)
     _configure_stdio()
     service = SidecarService()
@@ -751,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             service.dispatch("open", {"path": args.repo})
         except (GitFailure, ValueError, OSError) as error:
-            print(f"错误：{error}", file=sys.stderr)
+            print(tr("错误：{0}", error), file=sys.stderr)
             return 1
     for raw in sys.stdin:
         if not raw.strip():
@@ -759,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             request = json.loads(raw)
         except json.JSONDecodeError as error:
-            response = {"id": None, "ok": False, "error": f"无法解析请求：{error}", "details": ""}
+            response = {"id": None, "ok": False, "error": tr("无法解析请求：{0}", error), "details": ""}
         else:
             response = handle_request(service, request)
         sys.stdout.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")

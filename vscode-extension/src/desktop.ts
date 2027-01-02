@@ -2,6 +2,7 @@ import * as cp from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { findOnPath, splitCommand } from "./backend";
+import { t } from "./i18n";
 
 export interface DesktopLaunchOptions {
   root: string;
@@ -71,7 +72,7 @@ export function resolveDesktopCommand(options: DesktopLaunchOptions): string[] {
 export async function launchDesktop(options: DesktopLaunchOptions): Promise<void> {
   const [program, ...args] = resolveDesktopCommand(options);
   if (!program) {
-    throw new Error("未配置桌面客户端启动命令。");
+    throw new Error(t("No desktop client launch command is configured."));
   }
   await new Promise<void>((resolve, reject) => {
     let settled = false;
@@ -85,7 +86,7 @@ export async function launchDesktop(options: DesktopLaunchOptions): Promise<void
         return;
       }
       settled = true;
-      reject(new Error(`无法启动桌面客户端：${error.message}`));
+      reject(new Error(t("Could not start the desktop client: {0}", error.message)));
     });
     child.once("spawn", () => {
       if (settled) {
