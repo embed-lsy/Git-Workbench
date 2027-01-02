@@ -9,10 +9,11 @@ from git_workbench.icons import application_icon
 from git_workbench.ui import Workbench
 
 
+from git_workbench.i18n import tr
 def main():
     app = QApplication(sys.argv)
     app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
-    app.setApplicationName("Git 工作台")
+    app.setApplicationName(tr("Git 工作台"))
     app.setWindowIcon(application_icon())
     app.setStyle("Fusion")
     font = QFont()
