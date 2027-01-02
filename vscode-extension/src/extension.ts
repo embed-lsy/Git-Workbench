@@ -83,8 +83,7 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
   private backend?: BackendClient;
   private backendRoot?: string;
   private lastState: TaskPanelState | null = null;
-  private refreshing = false;
-  private refreshQueued = false;
+  private refreshChain: Promise<void> = Promise.resolve();
   private actionBusy = false;
   private updateBusy = false;
   private refreshTimer?: NodeJS.Timeout;
@@ -370,14 +369,18 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
   }
 
   async refresh(): Promise<void> {
+    // Serialize every refresh instead of dropping concurrent ones. A commit
+    // awaits this call, so it must read the post-commit state before resolving.
+    this.refreshChain = this.refreshChain
+      .catch(() => undefined)
+      .then(() => this.performRefresh());
+    return this.refreshChain;
+  }
+
+  private async performRefresh(): Promise<void> {
     if (!this.view) {
       return;
     }
-    if (this.refreshing) {
-      this.refreshQueued = true;
-      return;
-    }
-    this.refreshing = true;
     this.post({ type: "busy", busy: true });
     try {
       const backend = await this.ensureBackend();
@@ -392,11 +395,6 @@ class WorkbenchProvider implements vscode.WebviewViewProvider, vscode.Disposable
       this.post({ type: "state", state: keepState, error: describeError(error) });
     } finally {
       this.post({ type: "busy", busy: false });
-      this.refreshing = false;
-      if (this.refreshQueued) {
-        this.refreshQueued = false;
-        void this.refresh();
-      }
     }
   }
 
