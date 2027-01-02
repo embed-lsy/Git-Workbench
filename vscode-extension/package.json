@@ -2,7 +2,7 @@
   "name": "git-workbench",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "local",
   "private": true,
   "license": "MIT",
@@ -15,7 +15,8 @@
   "activationEvents": [
     "onView:gitWorkBench.sidebar",
     "onCommand:gitWorkBench.refresh",
-    "onCommand:gitWorkBench.openDesktop"
+    "onCommand:gitWorkBench.openDesktop",
+    "onCommand:gitWorkBench.checkUpdates"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -47,6 +48,11 @@
         "command": "gitWorkBench.openDesktop",
         "title": "%command.openDesktop%",
         "icon": "$(link-external)"
+      },
+      {
+        "command": "gitWorkBench.checkUpdates",
+        "title": "%command.checkUpdates%",
+        "icon": "$(cloud-download)"
       }
     ],
     "configuration": {
@@ -77,6 +83,23 @@
           "type": "string",
           "default": "",
           "markdownDescription": "%config.desktopCommand.description%"
+        },
+        "gitWorkBench.updateFeedUrl": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "%config.updateFeedUrl.description%"
+        },
+        "gitWorkBench.updateCheckFrequency": {
+          "type": "string",
+          "enum": ["daily", "weekly", "monthly", "never"],
+          "default": "daily",
+          "enumDescriptions": [
+            "%config.updateCheckFrequency.daily%",
+            "%config.updateCheckFrequency.weekly%",
+            "%config.updateCheckFrequency.monthly%",
+            "%config.updateCheckFrequency.never%"
+          ],
+          "description": "%config.updateCheckFrequency.description%"
         }
       }
     }

@@ -6,10 +6,10 @@ from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 
-from PySide6.QtCore import QDir, QEvent, QSettings, QSignalBlocker, QSize, QThreadPool, QTimer, Qt, Slot
-from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtCore import QDir, QEvent, QSettings, QSignalBlocker, QSize, QThreadPool, QTimer, Qt, QUrl, Slot
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget, QListWidgetItem,
@@ -49,6 +49,8 @@ from .worktrees import (
 
 
 from .i18n import AUTO, EN, LANGUAGE_SETTING as _LANGUAGE_SETTING, ZH, tr
+from .updates import UPDATE_FREQUENCIES, UpdateCheckError, check_for_updates, is_check_due
+from .version import __version__
 _HISTORY_PAGE = 200
 _READ_RETRY_DELAY = 15
 _REFRESH_INTERVAL = 3.0
@@ -60,6 +62,16 @@ _OPEN_LAST_SETTING = "app/openLastProject"
 _SOUND_ENABLED_SETTING = "app/actionSoundEnabled"
 _SOUND_VOLUME_SETTING = "app/actionSoundVolume"
 _EXTERNAL_EDITOR_COMMAND_SETTING = "app/externalEditorCommand"
+_UPDATE_FREQUENCY_SETTING = "app/updateCheckFrequency"
+_UPDATE_LAST_CHECK_SETTING = "app/updateLastCheck"
+_UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000
+_UPDATE_START_DELAY_MS = 1500
+_UPDATE_FREQUENCY_CAPTIONS = (
+    ("daily", "每天"),
+    ("weekly", "每周"),
+    ("monthly", "每月"),
+    ("never", "从不"),
+)
 
 
 def table(headers):
@@ -73,7 +85,7 @@ def table(headers):
 
 
 class Workbench(QMainWindow):
-    def __init__(self, settings: QSettings | None = None):
+    def __init__(self, settings: QSettings | None = None, *, auto_update: bool = True):
         super().__init__()
         self.settings = settings
         self.recent_projects = RecentProjects(settings)
@@ -122,6 +134,11 @@ class Workbench(QMainWindow):
         self._sound_pool = QThreadPool(self)
         self._sound_pool.setMaxThreadCount(1)
         self._sound_generation = 0
+        self._update_pool = QThreadPool(self)
+        self._update_pool.setMaxThreadCount(1)
+        self._update_busy = False
+        self._update_auto = False
+        self._update_url = ""
         self._task_snapshots: tuple[TaskSnapshot, ...] = ()
         self._task_request = None
         self._task_pool = QThreadPool(self)
@@ -145,6 +162,16 @@ class Workbench(QMainWindow):
         self.task_timer.setInterval(round(_TASK_REFRESH_INTERVAL * 1000))
         self.task_timer.timeout.connect(self._refresh_tasks)
         self.task_timer.start()
+        self.update_timer = QTimer(self)
+        self.update_timer.setInterval(_UPDATE_POLL_INTERVAL_MS)
+        self.update_timer.timeout.connect(self._auto_check_updates)
+        self._update_start_timer = QTimer(self)
+        self._update_start_timer.setSingleShot(True)
+        self._update_start_timer.setInterval(_UPDATE_START_DELAY_MS)
+        self._update_start_timer.timeout.connect(self._auto_check_updates)
+        if auto_update and self.settings is not None:
+            self.update_timer.start()
+            self._update_start_timer.start()
 
     def _build(self):
         self.backdrop = WaveBackground()
@@ -809,7 +836,7 @@ class Workbench(QMainWindow):
         sections = QListWidget()
         sections.setObjectName("sideList")
         sections.setAccessibleName(tr("设置分类"))
-        for name, icon in ((tr("启动"), "settings"), (tr("提交身份"), "user"), (tr("协作者"), "user"), (tr("操作音效"), "sound")):
+        for name, icon in ((tr("启动"), "settings"), (tr("提交身份"), "user"), (tr("协作者"), "user"), (tr("操作音效"), "sound"), (tr("关于"), "info")):
             sections.addItem(QListWidgetItem(toolbar_icon(icon), name))
         sections.setCurrentRow(0)
 
@@ -923,10 +950,110 @@ class Workbench(QMainWindow):
         self._update_sound_settings(save=False)
         layout.addWidget(sounds)
 
+        about, content = panel(margins=(14, 12, 14, 12), spacing=8)
+        about.setObjectName("settingsCard")
+        content.addWidget(section_title(tr("关于"), "info"))
+        content.addWidget(label(tr("当前版本：{0}", __version__)))
+        frequency_row = QHBoxLayout()
+        frequency_row.addWidget(label(tr("检查频率")))
+        self.update_frequency = QComboBox()
+        self.update_frequency.setAccessibleName(tr("自动检查更新频率"))
+        for value, caption in _UPDATE_FREQUENCY_CAPTIONS:
+            self.update_frequency.addItem(tr(caption), value)
+        preference = self._update_frequency()
+        self.update_frequency.setCurrentIndex(UPDATE_FREQUENCIES.index(preference))
+        self.update_frequency.currentIndexChanged.connect(self._save_update_frequency)
+        frequency_row.addWidget(self.update_frequency, 1)
+        content.addLayout(frequency_row)
+        update_row = QHBoxLayout()
+        self.update_button = button(tr("检查更新"), lambda: self._check_updates(), icon_name="refresh")
+        self.update_button.setToolTip(tr("从项目发布页检查是否有新版本"))
+        update_row.addWidget(self.update_button)
+        self.update_page_button = button(tr("打开发布页"), self._open_release_page, icon_name="target")
+        self.update_page_button.hide()
+        update_row.addWidget(self.update_page_button)
+        update_row.addStretch(1)
+        content.addLayout(update_row)
+        self.update_status = label("", "quiet")
+        self.update_status.setWordWrap(True)
+        content.addWidget(self.update_status)
+        layout.addWidget(about)
+
         layout.addStretch(1)
-        anchors = (startup, identity, collaborators, sounds)
+        anchors = (startup, identity, collaborators, sounds, about)
         sections.currentRowChanged.connect(lambda row: page.ensureWidgetVisible(anchors[row], 0, 10) if row >= 0 else None)
         return sections, page
+
+    def _update_frequency(self) -> str:
+        if self.settings is None:
+            return "daily"
+        value = self.settings.value(_UPDATE_FREQUENCY_SETTING, "daily", type=str)
+        return value if value in UPDATE_FREQUENCIES else "daily"
+
+    def _save_update_frequency(self, index):
+        if self.settings is None:
+            return
+        value = UPDATE_FREQUENCIES[index] if 0 <= index < len(UPDATE_FREQUENCIES) else "daily"
+        self.settings.setValue(_UPDATE_FREQUENCY_SETTING, value)
+        self.settings.sync()
+        if self.settings.status() != QSettings.Status.NoError:
+            self._set_notice(tr("无法保存更新设置。"), fail=True)
+            return
+        if value != "never":
+            QTimer.singleShot(0, self._auto_check_updates)
+
+    def _auto_check_updates(self):
+        if self.settings is None or self._update_busy:
+            return
+        frequency = self._update_frequency()
+        if frequency == "never":
+            return
+        try:
+            last = float(self.settings.value(_UPDATE_LAST_CHECK_SETTING, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if not is_check_due(last, frequency, time()):
+            return
+        self._check_updates(auto=True)
+
+    def _check_updates(self, *, auto=False):
+        if self._update_busy:
+            return
+        self._update_busy = True
+        self._update_auto = auto
+        self.update_button.setEnabled(False)
+        self.update_page_button.hide()
+        self.update_status.setText(tr("正在检查更新…"))
+        self._submit(check_for_updates, self._update_checked, pool=self._update_pool)
+
+    def _update_checked(self, info, error):
+        auto = self._update_auto
+        self._update_auto = False
+        self._update_busy = False
+        self.update_button.setEnabled(True)
+        if self.settings is not None:
+            self.settings.setValue(_UPDATE_LAST_CHECK_SETTING, str(time()))
+            self.settings.sync()
+        if error is not None:
+            self._update_url = ""
+            self.update_page_button.hide()
+            message = str(error) if isinstance(error, UpdateCheckError) else tr("检查更新失败：{0}", error)
+            self.update_status.setText(message)
+            return
+        self._update_url = info.url
+        if info.available:
+            self.update_status.setText(tr("发现新版本 {0}（当前 {1}）。", info.latest, info.current))
+            self.update_page_button.setVisible(bool(info.url))
+            if auto:
+                self._set_notice(tr("发现新版本 {0}（当前 {1}）。可在 设置 → 关于 查看。", info.latest, info.current))
+        else:
+            self.update_status.setText(tr("当前已是最新版本（{0}）。", info.current))
+            self.update_page_button.hide()
+
+    def _open_release_page(self):
+        url = QUrl(self._update_url)
+        if url.scheme() in ("http", "https"):
+            QDesktopServices.openUrl(url)
 
     def _save_startup(self, setting, value):
         if self.settings is not None:
@@ -2813,6 +2940,8 @@ class Workbench(QMainWindow):
         else:
             self.timer.stop()
             self.task_timer.stop()
+            self.update_timer.stop()
+            self._update_start_timer.stop()
             self._cancel_task_refresh()
             if self._scan_request is not None:
                 self._scan_request.set()

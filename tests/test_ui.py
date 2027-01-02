@@ -28,6 +28,7 @@ from git_workbench.recent_projects import RecentProjects
 from git_workbench.remote_dialogs import RemoteDialog
 from git_workbench.statistics_page import CommitHeatmap
 from git_workbench.ui import Workbench, _INACTIVE_REFRESH_DELAY
+from git_workbench.updates import UpdateCheckError, UpdateInfo
 from git_workbench.widgets import DiffView
 from git_workbench.worktrees import TaskSnapshot, TaskState
 
@@ -71,6 +72,7 @@ class UserFlowTests(unittest.TestCase):
         self.window._remote_pool.waitForDone()
         self.window._statistics_pool.waitForDone()
         self.window._sound_pool.waitForDone()
+        self.window._update_pool.waitForDone()
         self.app.processEvents()
         self.window.close()
         self.window._pool.waitForDone()
@@ -676,7 +678,7 @@ class UserFlowTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         settings_path = str(Path(temporary.name) / "preferences.ini")
         self.close_window()
-        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat), auto_update=False)
         self.window.show()
         change = FileChange("driver.c", working="M")
         self.show_state("main", (commit("a", "baseline"),), (change,))
@@ -733,7 +735,7 @@ class UserFlowTests(unittest.TestCase):
         self.assertEqual(self.repo.pull_context.call_count, 2)
 
         self.close_window()
-        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat), auto_update=False)
         self.assertFalse(self.window.sound_enabled.isChecked())
         self.assertEqual(self.window.sound_volume.value(), 57)
         self.assertEqual(self.window.sound_level.text(), "57%")
@@ -1311,7 +1313,7 @@ class UserFlowTests(unittest.TestCase):
         saved.remember_remote(recent, "gitee")
 
         self.close_window()
-        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat), auto_update=False)
         self.window.show()
         self.repo.root = recent
         head = self.show_state("main", (commit("b", "test"),))
@@ -1357,7 +1359,7 @@ class UserFlowTests(unittest.TestCase):
         self.assertTrue(self.window.auto_open.isChecked())
         self.window.auto_open.click()
         self.close_window()
-        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat), auto_update=False)
         self.assertFalse(self.window.auto_open.isChecked())
         with patch.object(self.window, "open_repo") as open_repo:
             self.window.open_last_project()
@@ -1454,7 +1456,7 @@ class UserFlowTests(unittest.TestCase):
         saved.remember_collaborators(root / "another-board", latest)
 
         self.close_window()
-        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat), auto_update=False)
         self.window.show()
         self.repo.root = root / "new-board"
         self.show_state("main", (commit("b", "new project"),))
@@ -1541,7 +1543,7 @@ class UserFlowTests(unittest.TestCase):
         saved.remember(root / "project")
         self.assertTrue(saved.remember_collaborators(root / "project", shared))
         self.close_window()
-        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat))
+        self.window = Workbench(QSettings(settings_path, QSettings.Format.IniFormat), auto_update=False)
         self.window.show()
         self.repo.root = root / "project"
         self.show_state("main", (commit("a", "base"),))
@@ -1562,6 +1564,78 @@ class UserFlowTests(unittest.TestCase):
                          ["shared@example.test", "shared@example.test"])
         legacy = replace(commit("b", "legacy", commit("a", "base")), email="shared@example.test")
         self.assertEqual(profile.role(legacy), "unknown")
+
+    def test_settings_checks_for_updates_and_reports_the_result(self):
+        window = self.window
+        window.nav.button(4).click()
+        categories = window.sidebar_pages.currentWidget()
+        category = categories.findItems("关于", Qt.MatchFlag.MatchExactly)[0]
+        categories.setCurrentItem(category)
+        self.assertTrue(window.update_button.isVisible())
+        self.assertTrue(window.update_page_button.isHidden())
+
+        info = UpdateInfo("0.5.0", "0.6.0", True, "https://example.test/releases/v0.6.0")
+        with patch("git_workbench.ui.check_for_updates", return_value=info) as checker:
+            window.update_button.click()
+            self.wait_for(lambda: window.update_status.text().startswith("发现新版本"), "update result")
+        checker.assert_called_once_with()
+        self.assertIn("0.6.0", window.update_status.text())
+        self.assertFalse(window.update_page_button.isHidden())
+
+        with patch("git_workbench.ui.check_for_updates", side_effect=UpdateCheckError("无法连接更新服务器。")):
+            window.update_button.click()
+            self.wait_for(lambda: window.update_status.text() == "无法连接更新服务器。", "update error")
+        self.assertTrue(window.update_page_button.isHidden())
+
+        latest = UpdateInfo("0.5.0", "0.5.0", False, "")
+        with patch("git_workbench.ui.check_for_updates", return_value=latest):
+            window.update_button.click()
+            self.wait_for(lambda: window.update_status.text().startswith("当前已是最新版本"), "up to date")
+        self.assertTrue(window.update_page_button.isHidden())
+
+    def test_update_check_frequency_controls_automatic_checks(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workbench-update-")
+        self.addCleanup(temporary.cleanup)
+        settings_path = Path(temporary.name) / "preferences.ini"
+        settings = QSettings(str(settings_path), QSettings.Format.IniFormat)
+        self.close_window()
+        self.window = Workbench(settings, auto_update=False)
+        self.window.show()
+        self.addCleanup(lambda: self.window.update_timer.stop())
+        self.addCleanup(lambda: self.window._update_start_timer.stop())
+
+        self.assertEqual(settings.value("app/updateCheckFrequency", "daily", type=str), "daily")
+        self.assertEqual(self.window.update_frequency.currentIndex(), 0)
+        self.window.nav.button(4).click()
+        categories = self.window.sidebar_pages.currentWidget()
+        categories.setCurrentItem(categories.findItems("关于", Qt.MatchFlag.MatchExactly)[0])
+
+        info = UpdateInfo("0.5.0", "0.6.0", True, "https://example.test/releases/v0.6.0")
+        with patch("git_workbench.ui.check_for_updates", return_value=info) as checker:
+            self.window._auto_check_updates()
+            self.wait_for(lambda: checker.call_count == 1, "start automatic check")
+            self.wait_for(lambda: "0.6.0" in self.window.notice.text(), "automatic update notice")
+            self.assertIn("0.6.0", self.window.update_status.text())
+            self.window._auto_check_updates()
+            self.app.processEvents()
+            checker.assert_called_once_with()
+            saved = float(settings.value("app/updateLastCheck", 0.0) or 0.0)
+            self.assertGreater(saved, 0.0)
+
+        self.window.update_frequency.setCurrentIndex(2)
+        self.assertEqual(settings.value("app/updateCheckFrequency", "", type=str), "monthly")
+        self.window.update_frequency.setCurrentIndex(3)
+        self.assertEqual(settings.value("app/updateCheckFrequency", "", type=str), "never")
+        settings.setValue("app/updateLastCheck", "0")
+        with patch("git_workbench.ui.check_for_updates", return_value=info) as checker:
+            self.window._auto_check_updates()
+            self.app.processEvents()
+            checker.assert_not_called()
+            latest = UpdateInfo("0.5.0", "0.5.0", False, "")
+            with patch("git_workbench.ui.check_for_updates", return_value=latest):
+                self.window.update_button.click()
+                self.wait_for(lambda: self.window.update_status.text().startswith("当前已是最新版本"),
+                              "manual update check when automatic is never")
 
     def test_remote_name_dropdown_shows_saved_address_and_allows_new_name(self):
         github = Remote("github", ("https://github.com/example/board.git",))
